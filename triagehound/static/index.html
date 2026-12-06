@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>TriageHound</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1020'/%3E%3Cpath d='M18 22l14-9 14 9v20l-14 9-14-9z' fill='none' stroke='%2358c8ff' stroke-width='4'/%3E%3Ccircle cx='18' cy='22' r='5' fill='%23ffd166'/%3E%3Ccircle cx='46' cy='22' r='5' fill='%23ff6b8a'/%3E%3Ccircle cx='32' cy='47' r='5' fill='%2334d399'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="34" height="34">
+            <path d="M17 20.5L32 11l15 9.5v23L32 53l-15-9.5z" fill="none" stroke="currentColor" stroke-width="3.2"/>
+            <path d="M17 20.5L32 33l15-12.5M32 33v20" fill="none" stroke="currentColor" stroke-width="1.7" opacity=".55"/>
+            <circle cx="17" cy="20.5" r="5.1" fill="#ffd166"/>
+            <circle cx="47" cy="20.5" r="5.1" fill="#ff6b8a"/>
+            <circle cx="32" cy="53" r="5.1" fill="#34d399"/>
+            <circle cx="32" cy="33" r="4.2" fill="#58c8ff"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">Triage<span>Hound</span></div>
+          <div class="brand-sub">ENDPOINT FORENSICS // LOCAL CONSOLE</div>
+        </div>
+      </div>
+
+      <div class="case-block">
+        <div class="case-line">
+          <span class="case-kicker">CASE //</span>
+          <h1 id="caseName">Загрузка…</h1>
+        </div>
+        <div id="hostChips" class="host-chips"></div>
+      </div>
+
+      <div class="top-right">
+        <div class="text-zoom" title="Масштаб текста интерфейса">
+          <button id="textMinus" aria-label="Уменьшить текст">A−</button>
+          <span id="textScaleLabel">100%</span>
+          <button id="textPlus" aria-label="Увеличить текст">A+</button>
+        </div>
+        <div id="utcClock" class="utc-clock">--:--:-- UTC</div>
+        <div class="search-box" id="searchBox">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <input id="globalSearch" type="search" autocomplete="off" spellcheck="false" placeholder="Узел, путь, IP, команда…">
+          <kbd>Ctrl K</kbd>
+          <div id="searchResults" class="search-results" hidden></div>
+        </div>
+        <div class="risk-orb" id="riskOrb" title="Сводный риск кейса">
+          <div class="risk-ring"></div>
+          <div class="risk-value"><span id="riskScore">0</span><small>RISK</small></div>
+        </div>
+        <div class="top-menu-wrap">
+          <button id="exportBtn" class="icon-btn" title="Экспорт">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 17v3h14v-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <div id="exportMenu" class="menu" hidden>
+            <button data-export="json">Скачать граф JSON</button>
+            <button data-export="findings">Находки CSV</button>
+            <button data-export="print">Печать / PDF</button>
+          </div>
+        </div>
+        <button id="helpBtn" class="icon-btn" title="Справка">?</button>
+      </div>
+    </header>
+
+    <div id="appBody">
+      <aside id="leftRail">
+        <nav class="rail-tabs" role="tablist">
+          <button class="rail-tab active" data-tab="graph" role="tab">
+            <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="6" cy="6" r="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="8" r="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="11" cy="18" r="2.4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 7l8 .8M7.4 8.2l2.8 7.6M16.6 10l-4.3 6.2" stroke="currentColor" stroke-width="1.5" opacity=".8"/></svg>
+            <span>Граф</span>
+          </button>
+          <button class="rail-tab" data-tab="findings" role="tab">
+            <svg viewBox="0 0 24 24" width="17" height="17"><path d="M12 3l9 16H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 9v4.5M12 16.5v.3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span>Находки</span><em id="findingsBadge">0</em>
+          </button>
+          <button class="rail-tab" data-tab="timeline" role="tab">
+            <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 6h16M4 12h11M4 18h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="19" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+            <span>Таймлайн</span>
+          </button>
+          <button class="rail-tab" data-tab="sources" role="tab">
+            <svg viewBox="0 0 24 24" width="17" height="17"><path d="M5 4h10l4 4v12H5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M14 4v5h5M8 13h8M8 17h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>Артефакты</span>
+          </button>
+          <button class="rail-tab" data-tab="iocs" role="tab">
+            <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="7" cy="6" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="9" cy="18" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+            <span>Сводка</span>
+          </button>
+        </nav>
+
+        <div id="sidebarScroll">
+          <section class="panel" id="panel-graph">
+            <div class="panel-label">СУЩНОСТИ <span id="visibleCount">0 / 0</span></div>
+            <div id="kindFilters" class="kind-filters"></div>
+
+            <div class="filter-block">
+              <div class="filter-head"><span>Минимальный риск</span><b id="riskValue">0</b></div>
+              <input type="range" id="riskRange" min="0" max="100" step="5" value="0">
+            </div>
+
+            <label class="switch"><input type="checkbox" id="findingsOnly"><span class="switch-ui"></span><span>Только инцидентные объекты</span></label>
+            <label class="switch"><input type="checkbox" id="hideIsolated" checked><span class="switch-ui"></span><span>Скрыть одиночные узлы</span></label>
+            <label class="switch"><input type="checkbox" id="hideSystem" checked><span class="switch-ui"></span><span>Скрыть системные УЗ Linux</span></label>
+            <label class="switch"><input type="checkbox" id="showAllEdges"><span class="switch-ui"></span><span>Показывать служебные связи</span></label>
+
+            <div class="divider"></div>
+            <div class="panel-label">УПРАВЛЕНИЕ</div>
+            <div class="action-grid">
+              <button id="fitBtn" class="action-btn">Вписать</button>
+              <button id="reheatBtn" class="action-btn">Силы</button>
+              <button id="clusterBtn" class="action-btn">Кластеры</button>
+              <button id="neighborsBtn" class="action-btn">Соседи</button>
+              <button id="overviewBtn" class="action-btn">Обзор</button>
+              <button id="fullBtn" class="action-btn">Весь граф</button>
+            </div>
+
+            <div class="legend" id="legend"></div>
+
+            <div class="hint-card">
+              <b>Как читать граф</b>
+              <p>Стрелка — направление связи. Цвет узла — тип сущности. Красное свечение — риск. Двойной клик раскрывает окружение.</p>
+            </div>
+          </section>
+
+          <section class="panel" id="panel-findings" hidden>
+            <div class="score-strip" id="findingsSummary"></div>
+            <div class="severity-filters" id="severityFilters"></div>
+            <div id="findingsList" class="finding-list"></div>
+          </section>
+
+          <section class="panel" id="panel-timeline" hidden>
+            <div class="panel-label">ХРОНОЛОГИЯ <span id="timelineCount"></span></div>
+            <input id="timelineSearch" class="mini-input" type="search" placeholder="Фильтр по событию, артефакту, пользователю…">
+            <div id="timelineList" class="timeline-list"></div>
+          </section>
+
+          <section class="panel" id="panel-iocs" hidden>
+            <div class="panel-label">УНИКАЛЬНЫЕ АРТЕФАКТЫ <span id="iocTotal"></span></div>
+            <div id="iocSections" class="ioc-sections"></div>
+            <div class="hint-card">
+              <b>Сводка по триажу</b>
+              <p>Уникальные IP, домены, хеши, учётные записи, хосты, службы и порты. Клик по строке открывает карточку объекта и его записи.</p>
+            </div>
+          </section>
+
+          <section class="panel" id="panel-sources" hidden>
+            <div class="panel-label">КАТЕГОРИИ <span id="artifactTotal"></span></div>
+            <div id="artifactList" class="artifact-list"></div>
+            <div class="divider"></div>
+            <div class="panel-label">ФАЙЛЫ ИСТОЧНИКОВ <span id="sourceFileCount"></span></div>
+            <input id="sourceSearch" class="mini-input" type="search" placeholder="Фильтр путей и артефактов…" autocomplete="off">
+            <div id="sourceFiles" class="source-files"></div>
+            <div id="sourceNotes"></div>
+          </section>
+        </div>
+
+        <div class="rail-footer">
+          <span id="buildInfo">TriageHound</span>
+          <span class="local-only"><i></i> LOCAL // NO TELEMETRY</span>
+        </div>
+      </aside>
+
+      <main id="stage">
+        <canvas id="graphCanvas"></canvas>
+
+        <div id="stageTop">
+          <div id="graphStats" class="hud-pill">—</div>
+          <div class="view-switch" id="viewSwitch">
+            <button data-view="graph" class="active">ГРАФ</button>
+            <button data-view="tree">ДЕРЕВО</button>
+            <button data-view="text">ТЕКСТ</button>
+          </div>
+          <div class="stage-actions">
+            <button id="zoomOutBtn" class="hud-btn" title="Уменьшить">−</button>
+            <span id="zoomLabel">100%</span>
+            <button id="zoomInBtn" class="hud-btn" title="Увеличить">+</button>
+            <button id="fitBtn2" class="hud-btn" title="Вписать">⌖</button>
+          </div>
+        </div>
+
+        <section id="artifactView" class="artifact-view" hidden>
+          <header class="av-head">
+            <div>
+              <div class="av-kicker">ARTIFACT EXPLORER</div>
+              <h2>Артефакты и записи</h2>
+              <p id="avSubtitle">Все нормализованные записи триажа с привязкой к объектам графа.</p>
+            </div>
+            <div class="av-stats" id="avStats"></div>
+          </header>
+          <div class="av-toolbar">
+            <div class="av-search">
+              <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <input id="artifactSearch" type="search" placeholder="Поиск по пути, команде, EventID, пользователю, источнику…" autocomplete="off">
+            </div>
+            <select id="artifactTypeFilter" class="av-select" title="Категория артефакта"></select>
+            <select id="artifactHostFilter" class="av-select" title="Хост"></select>
+            <select id="artifactActionFilter" class="av-select" title="Тип события"></select>
+            <button id="artifactClear" class="av-clear">Сбросить</button>
+          </div>
+          <div id="artifactActiveFilters" class="av-active-filters"></div>
+          <div class="av-list-head">
+            <span>ВРЕМЯ</span><span>АРТЕФАКТ</span><span>СОБЫТИЕ</span><span>СВЯЗИ</span>
+          </div>
+          <div id="artifactRecords" class="av-records"></div>
+          <div class="av-footer">
+            <span id="artifactCount">0 записей</span>
+            <button id="artifactMore" class="av-clear" hidden>Показать ещё</button>
+          </div>
+        </section>
+
+        <section id="iocView" class="ioc-view" hidden>
+          <header class="av-head">
+            <div>
+              <div class="av-kicker">IOC INDEX // UNIQUE ARTIFACTS</div>
+              <h2>Сводка по триажу</h2>
+              <p id="iocSubtitle">Уникальные сетевые индикаторы, хеши и объекты, собранные из всего кейса.</p>
+            </div>
+            <div class="av-stats" id="iocStats"></div>
+          </header>
+          <div class="av-toolbar">
+            <div class="av-search">
+              <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <input id="iocSearch" type="search" placeholder="Поиск по IP, хешу, домену, учётной записи, службе…" autocomplete="off">
+            </div>
+            <button id="iocCopy" class="av-clear">Копировать значение</button>
+            <button id="iocClear" class="av-clear">Сбросить фильтр</button>
+          </div>
+          <div id="iocBody" class="ioc-body"></div>
+        </section>
+
+        <section id="treeTextView" class="text-tree-view" hidden>
+          <header class="tt-head">
+            <div>
+              <div class="av-kicker">TEXT TREE / PSTREE</div>
+              <h2>Дерево связей</h2>
+              <p>Полный перечень всех объектов триажа и их связей; строки кликабельны. Режим ДЕРЕВО — фокусная иерархическая схема.</p>
+            </div>
+            <div class="tt-stats" id="ttStats"></div>
+          </header>
+          <div class="tt-toolbar">
+            <select id="ttRoot" class="av-select" title="Корень дерева"></select>
+            <select id="ttDepth" class="av-select" title="Глубина">
+              <option value="2">глубина 2</option>
+              <option value="3">глубина 3</option>
+              <option value="4" selected>глубина 4</option>
+              <option value="5">глубина 5</option>
+            </select>
+            <div class="av-search"><svg viewBox="0 0 24 24" width="17" height="17"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><input id="ttSearch" type="search" placeholder="Фильтр по объектам, путям, командам…" autocomplete="off"></div>
+            <label class="switch tt-switch"><input type="checkbox" id="ttAllLinks"><span class="switch-ui"></span><span>Все перекрёстные связи</span></label>
+            <button id="ttGraphBtn" class="av-clear">На графе</button>
+          </div>
+          <div id="treeTextContent" class="tt-content"></div>
+          <div class="tt-footer"><span id="ttCount">—</span><span class="tt-hint">клик по строке → карточка объекта</span></div>
+        </section>
+
+        <div id="pathBanner" class="path-banner" hidden>
+          <span id="pathText"></span>
+          <button id="clearPathBtn">Сбросить</button>
+        </div>
+
+        <div id="emptyState" class="empty-state" hidden>
+          <div class="empty-orb"></div>
+          <h2>Нет узлов для отображения</h2>
+          <p>Измените фильтры или нажмите «Обзор», чтобы вернуть исходный граф.</p>
+          <button id="emptyResetBtn" class="primary-btn">Сбросить фильтры</button>
+        </div>
+
+        <div id="loadingOverlay" class="loading-overlay">
+          <div class="loading-mark">
+            <svg viewBox="0 0 64 64" width="54" height="54"><path d="M17 20.5L32 11l15 9.5v23L32 53l-15-9.5z" fill="none" stroke="#58c8ff" stroke-width="3"/><circle cx="17" cy="20.5" r="4.5" fill="#ffd166"/><circle cx="47" cy="20.5" r="4.5" fill="#ff6b8a"/><circle cx="32" cy="53" r="4.5" fill="#34d399"/></svg>
+          </div>
+          <div class="loading-text">Строим связи…</div>
+          <div class="loading-sub" id="loadingSub">читаем граф</div>
+        </div>
+
+        <div id="tooltip" class="tooltip" hidden></div>
+        <div id="toast" class="toast" hidden></div>
+
+        <div class="canvas-help">
+          <span><b>ЛКМ</b> выбрать</span>
+          <span><b>2×ЛКМ</b> соседи</span>
+          <span><b>Пробел</b> панорама</span>
+          <span><b>F</b> вписать</span>
+        </div>
+      </main>
+
+      <aside id="drawer" class="drawer" aria-hidden="true">
+        <div id="drawerContent"></div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="workbenchModal" class="modal workbench-modal" hidden>
+    <div class="workbench-card">
+      <div class="wb-head">
+        <div>
+          <div class="modal-kicker">ARTIFACT WORKBENCH // NORMALIZED TABLE</div>
+          <h2 id="wbTitle">Таблица артефакта</h2>
+          <div id="wbMeta" class="wb-meta">—</div>
+        </div>
+        <div class="head-actions">
+          <button class="nav-back" data-nav-back hidden>← Назад</button>
+          <button class="modal-close" data-close-modal="workbenchModal">×</button>
+        </div>
+      </div>
+      <div class="wb-toolbar">
+        <div class="av-search"><svg viewBox="0 0 24 24" width="17" height="17"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><input id="wbSearch" type="search" placeholder="Поиск по всем полям, EventID, пути, команде…" autocomplete="off"></div>
+        <select id="wbSort" class="av-select" title="Сортировка">
+          <option value="time_desc">Сначала новые</option>
+          <option value="time_asc">Сначала старые</option>
+          <option value="risk_desc">По риску</option>
+          <option value="event_id">По EventID</option>
+        </select>
+        <label class="switch wb-switch"><input type="checkbox" id="wbFlagged"><span class="switch-ui"></span><span>Только инцидентные</span></label>
+        <button id="wbClearFilters" class="av-clear" hidden>Сбросить фильтры</button>
+        <button id="wbExport" class="av-clear">CSV</button>
+        <button id="wbRaw" class="av-clear">Исходный файл</button>
+      </div>
+      <div id="wbStats" class="wb-stats"></div>
+      <div class="wb-main">
+        <div class="wb-table-wrap"><table id="wbTable" class="wb-table"><colgroup id="wbCols"></colgroup><thead id="wbHead"></thead><tbody id="wbBody"></tbody></table></div>
+        <aside id="wbDetail" class="wb-detail"><div class="wb-detail-empty"><b>Выберите строку</b><span>Здесь появятся полные значения, атрибуты и связи записи.</span></div></aside>
+      </div>
+      <div class="wb-footer"><span id="wbCount">—</span><span class="tt-hint">клик по строке → полная карточка записи</span><button id="wbMore" class="av-clear" hidden>Показать ещё</button></div>
+    </div>
+  </div>
+
+  <div id="fileModal" class="modal file-modal" hidden>
+    <div class="modal-card file-card">
+      <div class="file-head">
+        <div>
+          <div class="modal-kicker">SOURCE INSPECTOR</div>
+          <h2 id="fileTitle">Файл артефакта</h2>
+          <div id="fileMeta" class="file-meta">—</div>
+        </div>
+        <div class="head-actions">
+          <button class="nav-back" data-nav-back hidden>← Назад</button>
+          <button class="modal-close" data-close-modal="fileModal">×</button>
+        </div>
+      </div>
+      <div class="file-toolbar">
+        <button id="fileTextMode" class="file-mode active">Текст</button>
+        <button id="fileHexMode" class="file-mode">Hex</button>
+        <div class="file-search"><input id="fileSearch" type="search" placeholder="Поиск по файлу…" autocomplete="off"><span id="fileHits"></span></div>
+        <button id="fileCopyPath" class="av-clear">Копировать путь</button>
+      </div>
+      <div id="fileBanner" class="file-banner" hidden></div>
+      <div id="fileViewer" class="file-viewer"></div>
+      <div class="file-footer">
+        <span id="fileStatus">—</span>
+        <button id="fileMore" class="av-clear" hidden>Загрузить ещё</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="helpModal" class="modal" hidden>
+    <div class="modal-card">
+      <button class="modal-close" data-close-modal="helpModal">×</button>
+      <div class="modal-kicker">TRIAGEHOUND // 1.3</div>
+      <h2>Консоль расследования: Windows KAPE и Linux UAC</h2>
+      <p>Программа объединяет артефакты KAPE/UAC и Eric Zimmerman Tools в одну модель: компьютеры, учётные записи, процессы, контейнеры, службы, задачи, USB, сетевые объекты и доказательства.</p>
+      <div class="help-grid">
+        <div><b>1. Соберите триаж</b><span>KAPE с Windows-артефактами, UAC-коллекция Linux или готовые CSV EvtxECmd, PECmd, AmcacheParser, AppCompatCacheParser, SrumECmd, MFTECmd, RECmd.</span></div>
+        <div><b>2. Запустите скан</b><span><code>python -m triagehound scan &lt;папка&gt; --serve</code></span></div>
+        <div><b>3. Выберите представление</b><span>Граф для связей (кластеры/силы), дерево для радиальной иерархии, текст — полный pstree-список всех объектов. Масштаб текста — A− / A+.</span></div>
+        <div><b>4. Откройте артефакт</b><span>«Артефакты» → запись → «Нормализованная таблица» (Artifact Workbench) или «Открыть файл» (Source Inspector). Для raw EVTX/MFT/LNK таблица автоматически берёт CSV от EZ Tools.</span></div>
+      </div>
+      <div class="help-shortcuts">
+        <span><kbd>Ctrl K</kbd> поиск</span>
+        <span><kbd>F</kbd> вписать</span>
+        <span><kbd>Esc</kbd> закрыть</span>
+        <span><kbd>1–4</kbd> вкладки</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

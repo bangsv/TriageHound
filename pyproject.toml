@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triagehound"
+version = "1.4.0"
+description = "BloodHound-style endpoint relationship graph for Windows KAPE/UAC triage"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "TriageHound" }]
+dependencies = []
+
+[project.scripts]
+triagehound = "triagehound.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["triagehound*"]
+
+[tool.setuptools.package-data]
+triagehound = ["static/*", "data/*"]

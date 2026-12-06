@@ -1,0 +1,2 @@
+# TriageHound has no mandatory third-party Python dependencies.
+# It is designed to run on a stock Windows Python installation.

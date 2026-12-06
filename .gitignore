@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+cases/
+parsed/
+shots/
+dev_*.py
+dev_*.txt
+tests/data/raw_triage/
+.scan-*
