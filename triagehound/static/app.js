@@ -93,7 +93,8 @@
     USN: 'USN-событие',
     ADS: 'ADS-поток',
     SRUM_USAGE: 'Использование SRUM',
-    OBSERVED: 'Наблюдение',
+    OBSERVED: 'Наблюдение', INVENTORY: 'Инвентарь', CORRELATION: 'Корреляция',
+    SIGMA_MATCH: 'Sigma', TIMELINE_EVENT: 'Supertimeline', YARA_MATCH: 'YARA',
     HAS_HASH: 'Хеш',
     EXECUTED: 'Запуск', PRESENT: 'Обнаружение', PROCESS_START: 'Процесс',
     CONNECT: 'Соединение', DNS: 'DNS', OPENED: 'Открытие файла', LOGON: 'Вход',
@@ -1929,6 +1930,18 @@
       <div><b>${esc(c.label)}</b><small>${esc(c.present ? c.detail : c.warning)}</small></div>
     </div>`).join('') || '<div class="dfir-muted">Артефакты не обнаружены.</div>';
     const gaps = coverage.items.filter(c => !c.present).length;
+    const ext = state.data?.external || {};
+    const extEnabled = ext.enabled !== false && ext.enabled !== undefined;
+    const extRows = [];
+    if (extEnabled) {
+      const y = ext.yara || {}, sg = ext.sigma || {}, rr = ext.regripper || {}, ar = ext.autoruns || {}, pl = ext.plaso || {};
+      extRows.push(`<div class="dfir-check"><b>${fmtNum(y.matches || 0)}</b><span>YARA: совпадений на ${fmtNum(y.files_scanned || 0)} файлах (${esc(y.status || '—')})</span></div>`);
+      extRows.push(`<div class="dfir-check"><b>${fmtNum(sg.matches || 0)}</b><span>Sigma: срабатываний на ${fmtNum(sg.records_scanned || 0)} событиях EVTX</span></div>`);
+      extRows.push(`<div class="dfir-check"><b>${fmtNum(rr.findings || 0)}</b><span>RegRipper: находок из ${fmtNum(rr.records || 0)} записей (${esc(rr.status || '—')})</span></div>`);
+      extRows.push(`<div class="dfir-check"><b>${fmtNum(ar.records || 0)}</b><span>Autoruns: записей автозапуска (${esc(ar.status || '—')})</span></div>`);
+      extRows.push(`<div class="dfir-check"><b>${fmtNum(pl.timeline_events || 0)}</b><span>Supertimeline: событий (${esc(pl.mode || '—')})</span></div>`);
+    }
+    const externalHtml = extRows.length ? `<section class="dfir-card"><div class="dfir-card-head"><h3>Внешние проверки</h3><span>YARA · Sigma · Autoruns · RegRipper · Plaso</span></div>${extRows.join('')}</section>` : '';
     $('iocBody').innerHTML = `<div class="dfir-overview">
       <div class="dfir-hero">
         <div><div class="dfir-hero-kicker">DFIR TRIAGE OVERVIEW</div>
@@ -1960,6 +1973,7 @@
           <div class="dfir-note"><b>Как читать IOC.</b> «структура» — адрес/URL/хеш из выделенного поля или сетевого узла; «из текста» — извлечено из командной строки или evidence по сетевому контексту. Версии файлов и имена в путях не считаются IP/доменами.</div>
         </section>
       </div>
+      ${externalHtml}
     </div>`;
   }
 

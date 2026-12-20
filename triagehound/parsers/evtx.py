@@ -15,6 +15,7 @@ from ..util import (
     open_csv,
     parse_timestamp,
     pick,
+    stable_id,
     to_iso,
     truncate,
 )
@@ -146,9 +147,15 @@ def parse_evtx_csv(path, builder: Builder, *, host_hint: str = "", source_rel: s
                 host = clean_value(row.get("Computer")) or host_hint
                 if host:
                     hosts[host] = hosts.get(host, 0) + 1
+                raw_fields = event_payload(row)
+                raw_record = _sigma_raw_record(
+                    builder, row, eid, channel, host, source_rel, raw_fields,
+                    to_iso(row.get("TimeCreated")), rows,
+                )
+                if raw_record and hasattr(builder, "sigma_events"):
+                    builder.sigma_events.append(raw_record)
                 obs = _parse_event(row, eid, channel, host, source_rel)
                 if obs:
-                    raw_fields = event_payload(row)
                     if raw_fields:
                         obs.attrs.setdefault("event_data", raw_fields)
                         obs.attrs.setdefault("payload_data", {
@@ -172,6 +179,44 @@ def parse_evtx_csv(path, builder: Builder, *, host_hint: str = "", source_rel: s
             + (" Примеры: " + "; ".join(error_samples) if error_samples else "")
         )
     return {"rows": rows, "events": events, "hosts": hosts}
+
+
+def _sigma_raw_record(builder: Builder, row: dict[str, str], eid: str, channel: str,
+                      host: str, source: str, raw_fields: dict[str, Any], ts: str,
+                      row_no: int) -> Optional[dict[str, Any]]:
+    """Keep a complete event for Sigma even when no graph handler exists."""
+    try:
+        host_id = builder.ensure_host(host) if host else ""
+        record_id = stable_id(
+            "record",
+            f"evtxraw|{source}|{row_no}|{eid}|{row.get('RecordId') or ''}|{ts}", 16,
+        )
+        path = (raw_fields.get("NewProcessName") or raw_fields.get("Image")
+                or raw_fields.get("TargetFilename") or raw_fields.get("ImagePath")
+                or raw_fields.get("ServiceFileName") or "")
+        return {
+            "id": record_id, "artifact": "Event Log (EVTX)", "action": "RAW",
+            "title": f"EVTX · EventID {eid} · {channel}".strip(" ·"),
+            "timestamp": ts, "host": host, "user": raw_fields.get("TargetUserName") or raw_fields.get("SubjectUserName") or "",
+            "path": path, "path2": "", "process": raw_fields.get("Image") or "",
+            "parent": raw_fields.get("ParentImage") or "", "cmdline": raw_fields.get("CommandLine") or "",
+            "remote": raw_fields.get("DestinationIp") or raw_fields.get("IpAddress") or "",
+            "remote_kind": "", "port": raw_fields.get("DestinationPort") or "",
+            "name": "", "target_user": "", "group": "", "sid": "", "event_id": eid,
+            "channel": channel, "source": source, "evidence": f"{channel} · EventID {eid}",
+            "summary": raw_fields.get("CommandLine") or raw_fields.get("NewProcessName") or "",
+            "attrs": {
+                "event_data": raw_fields,
+                "Provider_Name": clean_value(row.get("Provider")),
+                "payload_data": {
+                    f"PayloadData{i}": clean_value(row.get(f"PayloadData{i}"))
+                    for i in range(1, 7) if clean_value(row.get(f"PayloadData{i}"))
+                },
+            },
+            "node_ids": [host_id] if host_id else [],
+        }
+    except Exception:
+        return None
 
 
 def _parse_event(row: dict[str, str], eid: str, channel: str, host: str,

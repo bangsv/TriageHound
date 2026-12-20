@@ -22,7 +22,32 @@
 - Умеет открывать **исходный файл артефакта** прямо в интерфейсе (текст + hex, поиск, hash, догрузка больших файлов).
 - Строит **DFIR-обзор** и проверяет покрытие коллекции: какие ключевые артефакты есть, а каких не хватает для уверенных выводов.
 - Работает локально и умеет собирать **один автономный HTML-отчёт**.
+- Запускает **YARA** (523 файла правил), **Sigma** (2 879 Windows- и 249 Linux-правил, полный поток EVTX), **RegRipper 3.0**, **Autoruns** (при наличии `autorunsc64.exe`) и **Plaso/встроенную super-timeline**; их находки участвуют в общем риске и кросс-движковой корреляции. Внешние проверки отключаются `--external off`.
 
+## Внешние проверки: YARA, Sigma, Autoruns, RegRipper, Plaso
+
+Запускаются после разбора артефактов, но **до** расширенных эвристик. Поэтому их находки попадают в общий риск, связанные узлы графа и последующие корреляционные проверки.
+
+- **YARA** — встроенная база [YARA-Rules/rules](https://github.com/Yara-Rules/rules) (523 `.yar`-файла, 6,4 МБ) в `triagehound/rules/yara`. Сканируются файлы с исполняемыми/скриптовыми/документными расширениями из дерева KAPE/UAC, включая пользовательские каталоги и payload-файлы без регистрации в discovery. Для каждого совпадения создаётся запись `YARA`; по значимым правилам — находка. Правила `PECheck`/упаковщики не засоряют Findings. Используется локальный CLI `yara` (PATH, `--yara-rules`). Ограничения: до 1400 файлов, 32 МБ на файл, 180 с; не сканируются сырые EVTX/MFT/hives.
+- **Sigma** — 2879 Windows-правил и 249 Linux-правил [SigmaHQ/sigma](https://github.com/SigmaHQ/sigma) (`rules/sigma_windows.json`, `rules/sigma_linux.json`; правила `rules`, `rules-emerging-threats`, `rules-threat-hunting`). Встроенный оценщик поддерживает основные селекторы/модификаторы (`contains`, `startswith`, `endswith`, `re`, `base64offset`, `windash`, `cidr`, `all`, `1 of`, `all of`, `and/or/not`), разбивает правила по product/category/service/channel и читает **полный поток EVTX**, а не только нормализованные graph-записи. Для UAC/Linux сопоставляются process_creation, file_event, network_connection, auth/sshd, syslog и cron; auditd-правила требуют auditd-источник. Находки имеют префикс `sigma_`, MITRE-теги из `attack.tXXXX`. Правила Sigma остаются под Detection Rule License 1.1 (`rules/sigma_LICENSE.txt`). Подробное сравнение с Hayabusa/Chainsaw/rsigma/sigma2sql/Zircolite — в [docs/sigma_engines.md](docs/sigma_engines.md).
+- **Autoruns** — если найден `autorunsc64.exe`/`autorunsc.exe` (`--autoruns` или PATH), выполняется offline-режим `autorunsc -a * -c -h -s -z <Windows> <Users/profile>`. Для offline-режима нужны права администратора; Sysinternals Autoruns не распространяется в архиве. Если бинарник недоступен или offline-запуск не удался, создаётся явно помеченный fallback `Autoruns (fallback)` из уже распарсенных автозапусков/служб/задач/WMI. Записи и находки `autoruns_*` участвуют в риске.
+- **RegRipper** — встроенный [RegRipper 3.0](https://github.com/keydet89/RegRipper3.0) CLI `rip.exe` с плагинами и `p2x5124.dll` в `triagehound/tools/regripper`. Offline hives `SYSTEM/SOFTWARE/SAM/SECURITY/DEFAULT` и `Users/*/NTUSER.DAT` разбираются через `-a`; персистентные/защитные плагины создают записи `RegRipper` и находки `regripper_*`. Кэш-плагины остаются записями, но не Findings, чтобы не дублировать MFT/ShimCache.
+- **Plaso / super timeline** — при наличии `log2timeline.py` и `psort.py` запускается Plaso, CSV `l2tcsv` импортируется в записи и Timeline как `Plaso`. Если Plaso не установлен, строится встроенная `Supertimeline` из всех timestamped-записей (приоритет находкам, лимит 3000 событий). Установка Plaso опциональна: `pip install plaso`; интерфейс Timeline остаётся тем же.
+- **Кросс-движковая корреляция** — если один объект/хост подтверждён несколькими независимыми внешними движками, добавляется находка `external_corroboration` с повышенным риском.
+- Всё отключается одним ключом `--external off`. Пути к правилам/бинарникам: `--yara-rules`, `--autoruns`, `--regripper`; таймауты — `--yara-timeout`, `--sigma-timeout`, `--autoruns-timeout`, `--regripper-timeout`, `--plaso-timeout`.
+
+
+Пример:
+
+```powershell
+python triagehound.py scan "D:\Cases\CASE-01\KAPE" --ez-tools "C:\Tools\KAPE\Modules\bin" --external auto --serve
+# отключить внешние проверки:
+python triagehound.py scan "D:\Cases\CASE-01\KAPE" --external off
+```
+
+Статус и метрики внешних проверок сохраняются в `graph.json` (`external`), `case.json` и выводятся в итоговой сводке CLI. В графе и «Артефактах» появляются категории `YARA`, `Sigma`, `RegRipper`, `Autoruns`, `Supertimeline`; их записи открываются в Artifact Workbench. Для каждого артефакта со статистикой строк/событий создаётся нормализованная запись (или явная сводка инвентаря), поэтому счётчики строк, событий и записей не расходятся; Amcache PnP/Container/Driver сохраняют все строки, включая отфильтрованные для графа.
+
+```
 ## Скриншоты
 
 | Граф | Дерево |
@@ -48,6 +73,14 @@
 | MFT Explorer | DFIR-обзор и IOC |
 |---|---|
 | ![MFT Explorer](docs/mft_explorer.png) | ![DFIR-обзор](docs/dfir_overview.png) |
+
+| Внешние проверки |
+|---|
+| ![Внешние проверки](docs/external_overview.png) |
+
+| Согласованность артефактов | Сравнение EVTX-движков |
+|---|---|
+| ![Согласованность](docs/artifact_counts.png) | [docs/sigma_engines.md](docs/sigma_engines.md) |
 
 | Несколько include/exclude в одном столбце | Карточки программ |
 |---|---|
@@ -281,6 +314,12 @@ triagehound/
 ├── graph.py        # модель графа, риск, pruning, сериализация, каталог MFT
 ├── iocs.py         # серверная индексация IOC и классификация IP
 ├── analytics.py    # расширенные скриптовые эвристики, корреляция, sequence/temporal/statistics
+├── external.py     # оркестрация YARA/Sigma/Autoruns/RegRipper/Plaso
+├── yara.py         # YARA CLI: staging файлов, разбор совпадений, Findings
+├── sigma.py        # встроенный Sigma-оценщик EVTX
+├── regripper.py    # RegRipper rip.exe для offline hives
+├── autoruns.py     # Autoruns/fallback автозапусков
+├── plaso.py        # Plaso l2tcsv и встроенная Supertimeline
 ├── parsers/        # EVTX, Prefetch, Amcache, ShimCache, SRUM, MFT/ADS, LNK, USN, RECmd, Browser, UAC/Linux
 ├── web.py          # локальный HTTP-сервер + Source Inspector API
 └── static/         # UI без внешних зависимостей
@@ -296,6 +335,7 @@ triagehound/
 - UAC поддерживает Linux-коллекции с `uac.log` + `live_response`; другие форматы UAC могут требовать доработки.
 - Это не замена полному forensic-пакету: TriageHound помогает быстро увидеть связи и приоритеты, а не доказывает факт атаки.
 - Нет встроенной отправки в Neo4j/BloodHound; экспорт JSON/CSV можно адаптировать под свой пайплайн.
+- YARA/Sigma используют встроенные снимки открытых баз; для обновления замените `rules/` или укажите `--yara-rules`. Autoruns не входит в архив (лицензия Sysinternals) и требует прав администратора для offline-режима; без него используется fallback. Plaso устанавливается отдельно (`pip install plaso`), иначе строится встроенная Supertimeline.
 - Source Inspector ищет по первым 200 КБ (догрузка доступна), а для очень больших бинарных файлов показывает hex-фрагмент.
 
 ## Безопасность

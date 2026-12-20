@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import re
 from typing import Any, Optional
@@ -6,6 +6,24 @@ from typing import Any, Optional
 from ..builder import Builder, Observation
 from ..graph import host_scope, normalize_path, path_is_user_writable
 from ..util import clean_value, open_csv, pick
+
+
+def _inventory_record(builder: Builder, artifact: str, row: dict, *, source_rel: str = "",
+                      host_hint: str = "", row_no: int = 0) -> None:
+    """Keep unselected Amcache rows inspectable instead of dropping them.
+
+    The USB/file/driver filters intentionally focus graph findings, but the
+    artifact table should still explain all rows counted in its header.
+    """
+    path = pick(row, "FullPath", "KeyName", "DriverName", "ModelName", "FriendlyName", "Model")
+    title = f"{artifact}: {path or pick(row, 'FriendlyName') or 'запись'}"
+    builder.add_artifact_record(
+        id=f"record:amcache:{artifact}:{source_rel}:{row_no}",
+        artifact=artifact, action="INVENTORY", title=title,
+        host=host_hint, path=path, name=pick(row, "FriendlyName", "ModelName", "KeyName"),
+        source=source_rel, evidence="Amcache: строка не прошла фильтр графа, сохранена как инвентарь",
+        attrs={k: v for k, v in row.items() if v not in (None, "", [])},
+    )
 
 
 def _is_noise_path(path: str) -> bool:
@@ -36,11 +54,14 @@ def parse_amcache_files(path, builder: Builder, *, host_hint: str = "", source_r
         rows += 1
         full = pick(row, "FullPath")
         if not full or _is_noise_path(full):
+            _inventory_record(builder, "Amcache", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if pick(row, "IsOsComponent").casefold() == "true":
+            _inventory_record(builder, "Amcache", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         publisher = pick(row, "Publisher")
         if not _should_add_file(full, publisher, builder, host_hint):
+            _inventory_record(builder, "Amcache", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         obs = Observation(
             "Amcache", "PRESENT",
@@ -65,6 +86,8 @@ def parse_amcache_files(path, builder: Builder, *, host_hint: str = "", source_r
         builder.observe(obs)
         events += 1
     builder.graph.artifact_stat("Amcache", rows=rows, files=1)
+    if rows > events:
+        builder.graph.artifact_stat("Amcache", events=rows - events)
     return {"rows": rows, "events": events}
 
 
@@ -89,13 +112,16 @@ def parse_amcache_devices(path, builder: Builder, *, host_hint: str = "", source
             or "wpd" in text
         )
         if not storage:
+            _inventory_record(builder, "Amcache (PnP)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         name = (pick(row, "Model") or pick(row, "BusReportedDescription")
                 or pick(row, "Description") or pick(row, "Compid") or "USB device")
         if name.lower() in {"usb device", "unknown", "disk drive", "volume"}:
+            _inventory_record(builder, "Amcache (PnP)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if any(x in name.lower() for x in ("root hub", "host controller", "composite device",
                                            "input device", "pointing device", "usb hub")):
+            _inventory_record(builder, "Amcache (PnP)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         vid = pid = serial = ""
         m = re.search(r"vid_([0-9a-f]{4}).*?pid_([0-9a-f]{4})", text)
@@ -119,6 +145,8 @@ def parse_amcache_devices(path, builder: Builder, *, host_hint: str = "", source
         builder.observe(obs)
         events += 1
     builder.graph.artifact_stat("Amcache (PnP)", rows=rows, files=1)
+    if rows > events:
+        builder.graph.artifact_stat("Amcache (PnP)", events=rows - events)
     return {"rows": rows, "events": events}
 
 
@@ -130,13 +158,17 @@ def parse_amcache_containers(path, builder: Builder, *, host_hint: str = "", sou
         category = (pick(row, "PrimaryCategory") + " " + pick(row, "Categories")).lower()
         name = pick(row, "FriendlyName") or pick(row, "ModelName")
         if not name:
+            _inventory_record(builder, "Amcache (Container)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if not any(x in category for x in ("usb", "wpd", "portable", "smartphone", "media player", "storage")):
+            _inventory_record(builder, "Amcache (Container)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if any(x in name.lower() for x in ("vmware", "virtual", "monitor", "display", "computer",
                                            "root hub", "host controller", "usb hub")):
+            _inventory_record(builder, "Amcache (Container)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if name.lower() in {"disk drive", "volume", "usb device"}:
+            _inventory_record(builder, "Amcache (Container)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         obs = Observation(
             "Amcache (Container)", "USB",
@@ -150,6 +182,8 @@ def parse_amcache_containers(path, builder: Builder, *, host_hint: str = "", sou
         builder.observe(obs)
         events += 1
     builder.graph.artifact_stat("Amcache (Container)", rows=rows, files=1)
+    if rows > events:
+        builder.graph.artifact_stat("Amcache (Container)", events=rows - events)
     return {"rows": rows, "events": events}
 
 
@@ -160,10 +194,13 @@ def parse_amcache_drivers(path, builder: Builder, *, host_hint: str = "", source
         rows += 1
         image = pick(row, "KeyName", "DriverName")
         if not image:
+            _inventory_record(builder, "Amcache (Driver)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if pick(row, "DriverInBox").casefold() == "true":
+            _inventory_record(builder, "Amcache (Driver)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         if "microsoft" in pick(row, "DriverCompany").lower():
+            _inventory_record(builder, "Amcache (Driver)", row, source_rel=source_rel, host_hint=host_hint, row_no=rows)
             continue
         obs = Observation(
             "Amcache (Driver)", "PRESENT",
@@ -178,5 +215,7 @@ def parse_amcache_drivers(path, builder: Builder, *, host_hint: str = "", source
         builder.observe(obs)
         events += 1
     builder.graph.artifact_stat("Amcache (Driver)", rows=rows, files=1)
+    if rows > events:
+        builder.graph.artifact_stat("Amcache (Driver)", events=rows - events)
     return {"rows": rows, "events": events}
 

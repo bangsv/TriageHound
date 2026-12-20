@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "triagehound"
-version = "1.4.0"
+version = "1.6.0"
 description = "BloodHound-style endpoint relationship graph for Windows KAPE/UAC triage"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,4 +19,8 @@ triagehound = "triagehound.cli:main"
 include = ["triagehound*"]
 
 [tool.setuptools.package-data]
-triagehound = ["static/*", "data/*"]
+triagehound = [
+  "static/*", "data/*",
+  "rules/*.json", "rules/*.txt", "rules/yara/*", "rules/yara/*/*",
+  "tools/regripper/*", "tools/regripper/plugins/*"
+]

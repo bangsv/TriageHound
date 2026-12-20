@@ -40,6 +40,15 @@ class ScanOptions:
     ez_tools: str = ""
     max_nodes: int = 4500
     max_mft_rows: int = 1_200_000
+    external: str = "auto"       # auto | off
+    yara_rules: str = ""
+    yara_timeout: int = 180
+    sigma_timeout: int = 90
+    autoruns_path: str = ""
+    autoruns_timeout: int = 150
+    regripper_path: str = ""
+    regripper_timeout: int = 90
+    plaso_timeout: int = 300
     verbose: bool = False
     progress: Optional[Callable[[str], None]] = None
 
@@ -185,6 +194,23 @@ def scan(opts: ScanOptions) -> ScanResult:
             graph.warnings.append(f"{af.rel}: ошибка разбора — {exc}")
             if opts.verbose:
                 traceback.print_exc()
+
+    # External engines run before advanced heuristics so their findings and
+    # records can escalate existing chains (YARA/Sigma/Autoruns/RegRipper).
+    external_report: dict = {}
+    if opts.external != "off":
+        from .external import run_external_analyzers
+        _log(opts, "YARA / Sigma / Autoruns / RegRipper / Super timeline…")
+        try:
+            external_report = run_external_analyzers(builder, opts, source_files)
+        except Exception as exc:
+            external_report = {"enabled": True, "error": f"{type(exc).__name__}: {exc}"[:500]}
+            graph.warnings.append(f"Внешние анализаторы: {type(exc).__name__}: {exc}")
+            if opts.verbose:
+                traceback.print_exc()
+    else:
+        external_report = {"enabled": False, "reason": "--external off"}
+        graph.external_analysis = external_report
     builder.finish()
 
     _log(opts, "Построение графа и применение правил…")
@@ -199,6 +225,7 @@ def scan(opts: ScanOptions) -> ScanResult:
         "elapsed_seconds": round(time.time() - started, 2),
     })
     data["tools"] = tool_status.as_dict()
+    data["external"] = external_report
     if not tool_status.tools and opts.tools != "off":
         data["warnings"].append(
             "Eric Zimmerman Tools не найдены. Обработаны только готовые CSV. "
@@ -223,6 +250,7 @@ def scan(opts: ScanOptions) -> ScanResult:
         "severity": data["meta"]["severity"],
         "hosts": data["meta"]["hosts"],
         "tools": data["tools"],
+        "external": data.get("external", {}),
     }
     write_json(opts.case_dir / "case.json", case_meta, pretty=True)
 

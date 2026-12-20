@@ -52,6 +52,20 @@ def _print_summary(result, report: Path | None) -> None:
           f"medium {sev.get('medium', 0)}, low {sev.get('low', 0)})")
     print(f"  Риск:       {meta.get('risk_score', 0)}/100")
     print(f"  Время:      {result.elapsed:.1f} с")
+    ext = result.graph_data.get("external") or {}
+    if ext.get("enabled"):
+        y = ext.get("yara") or {}
+        s = ext.get("sigma") or {}
+        rr = ext.get("regripper") or {}
+        ar = ext.get("autoruns") or {}
+        pl = ext.get("plaso") or {}
+        print(f"  YARA:       {y.get('matches', 0)} совпадений / {y.get('files_scanned', 0)} файлов ({y.get('status', '—')})")
+        print(f"  Sigma:      {s.get('matches', 0)} совпадений / {s.get('records_scanned', 0)} событий ({s.get('mode', '—')})")
+        print(f"  RegRipper:  {rr.get('findings', 0)} находок / {rr.get('records', 0)} записей ({rr.get('status', '—')})")
+        print(f"  Autoruns:   {ar.get('records', 0)} записей, {ar.get('findings', 0)} находок ({ar.get('status', '—')})")
+        print(f"  Supertimeline: {pl.get('timeline_events', 0)} событий ({pl.get('mode', '—')})")
+    if ext.get("correlation"):
+        print(f"  Корреляция: {ext['correlation'].get('findings', 0)} подтверждённых объектов")
     print(f"  Кейс:       {result.case_dir}")
     if report:
         print(f"  Отчёт:      {report}")
@@ -95,6 +109,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
         ez_tools=args.ez_tools or "",
         max_nodes=args.max_nodes,
         max_mft_rows=args.max_mft_rows,
+        external=args.external,
+        yara_rules=args.yara_rules or "",
+        yara_timeout=args.yara_timeout,
+        sigma_timeout=args.sigma_timeout,
+        autoruns_path=args.autoruns or "",
+        autoruns_timeout=args.autoruns_timeout,
+        regripper_path=args.regripper or "",
+        regripper_timeout=args.regripper_timeout,
+        plaso_timeout=args.plaso_timeout,
         verbose=args.verbose,
         progress=progress,
     )
@@ -183,6 +206,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--ez-tools", help="каталог с EvtxECmd.exe/PECmd.exe/... (можно указать KAPE\\Modules\\bin)")
     s.add_argument("--max-nodes", type=int, default=4500, help="лимит узлов в graph.json")
     s.add_argument("--max-mft-rows", type=int, default=1_200_000, help="лимит строк MFT")
+    s.add_argument("--external", choices=["auto", "off"], default="auto",
+                   help="внешние проверки: YARA, Sigma, Autoruns, RegRipper, Plaso/supertimeline")
+    s.add_argument("--yara-rules", help="каталог с index.yar или один .yar-файл (по умолчанию встроенная база YARA-Rules)")
+    s.add_argument("--yara-timeout", type=int, default=180)
+    s.add_argument("--sigma-timeout", type=int, default=90)
+    s.add_argument("--autoruns", help="путь к autorunsc64.exe/autorunsc.exe; иначе поиск в PATH")
+    s.add_argument("--autoruns-timeout", type=int, default=150)
+    s.add_argument("--regripper", help="путь к rip.exe; по умолчанию встроенный RegRipper")
+    s.add_argument("--regripper-timeout", type=int, default=90)
+    s.add_argument("--plaso-timeout", type=int, default=300)
     s.add_argument("--no-report", action="store_true", help="не создавать report.html")
     s.add_argument("--serve", action="store_true", help="запустить локальный веб-интерфейс после скана")
     s.add_argument("--port", type=int, default=8765, help="порт веб-интерфейса")

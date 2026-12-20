@@ -185,6 +185,9 @@ class Builder:
         self.case_name = case_name
         self.default_host = normalize_host(default_host)
         self.rule_engine = RuleEngine(self)
+        # Complete raw EVTX events for Sigma; the normal parser deliberately
+        # normalizes only selected event IDs for the graph.
+        self.sigma_events: list[dict[str, Any]] = []
         self.sid_users: dict[str, str] = {}
         self._host_users: set[tuple[str, str]] = set()
         self._artifact_files: set[tuple[str, str]] = set()
@@ -731,7 +734,42 @@ class Builder:
         self.rule_engine.evaluate(obs, ctx)
         self.graph.add_record(self._record_payload(obs, ctx, record_id))
 
+    def _ensure_artifact_records(self) -> None:
+        """Never leave an artifact with statistics but an empty table.
+
+        Most artifacts have normalized records; some are inventory summaries
+        (UAC source/file counters, imported super-timelines, correlation
+        results). For those, add one explicit summary record instead of
+        showing “3000 events / 0 records” in the UI. Real per-row records
+        (Sigma, YARA, Amcache inventory, etc.) are added by their producers.
+        """
+        counts: dict[str, int] = {}
+        for record in self.graph.records:
+            name = str(record.get("artifact") or "")
+            canonical = ARTIFACT_STAT_MAP.get(name, name)
+            counts[canonical] = counts.get(canonical, 0) + 1
+        for name, stat in list(self.graph.artifacts.items()):
+            if counts.get(name, 0):
+                continue
+            rows = int(stat.get("rows") or 0)
+            events = int(stat.get("events") or 0)
+            files = int(stat.get("files") or 0)
+            if not (rows or events):
+                continue
+            host = self.default_host or (self.graph.meta_hosts[0] if getattr(self.graph, "meta_hosts", None) else "unknown-host")
+            host_id = self.ensure_host(host) if host else ""
+            self.add_artifact_record(
+                artifact=name, action="INVENTORY",
+                title=f"Инвентарь: {name}",
+                host=host,
+                source="artifact inventory",
+                evidence=f"{rows} строк · {events} событий · {files} файлов",
+                attrs={"rows": rows, "events": events, "files": files, "summary": True},
+                node_ids=[host_id] if host_id else [],
+            )
+
     def finish(self) -> None:
+        self._ensure_artifact_records()
         self.rule_engine.finalize()
         # Cross-artifact, statistical and sequence heuristics run last, when
         # all records and parser-level findings are available.
