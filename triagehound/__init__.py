@@ -5,5 +5,5 @@ exports into an investigation graph (BloodHound-style) without sending data
 anywhere.
 """
 
-__version__ = "1.4.0"
+__version__ = "1.6.0"
 APP_NAME = "TriageHound"

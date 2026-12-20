@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import APP_NAME, __version__
+from .iocs import ensure_ioc_index
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -18,6 +19,7 @@ class CaseRequestHandler(BaseHTTPRequestHandler):
     case_dir: Path = Path(".")
     source_dir: Path = Path(".")
     allowed_sources: set[str] = set()
+    graph_payload: bytes | None = None
     server_version = f"{APP_NAME}/{__version__}"
 
     def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - stdlib signature
@@ -122,7 +124,9 @@ class CaseRequestHandler(BaseHTTPRequestHandler):
             return
         if route == "/graph.json":
             target = self.case_dir / "graph.json"
-            if target.exists():
+            if self.graph_payload is not None:
+                self._send(200, self.graph_payload, "application/json; charset=utf-8")
+            elif target.exists():
                 self._send(200, target.read_bytes(), "application/json; charset=utf-8")
             else:
                 self._send(404, b'{"error":"graph.json not found"}', "application/json")
@@ -170,15 +174,21 @@ def make_server(case_dir: Path, port: int = 8765, host: str = "127.0.0.1") -> Th
         source_dir = Path(case_meta.get("source_dir", ".")).resolve()
     except (OSError, ValueError):
         pass
+    graph_payload = None
     try:
         graph = json.loads((case_dir / "graph.json").read_text(encoding="utf-8"))
         allowed = {str(s.get("path", "")) for s in graph.get("sources", []) if s.get("path")}
+        # Upgrade the Summary index of cases scanned by 1.5.0 in memory. This
+        # makes nested event_data IPs visible without rewriting evidence files.
+        if ensure_ioc_index(graph):
+            graph_payload = json.dumps(graph, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except (OSError, ValueError):
         pass
     handler = type("BoundCaseHandler", (CaseRequestHandler,), {
         "case_dir": case_dir,
         "source_dir": source_dir,
         "allowed_sources": allowed,
+        "graph_payload": graph_payload,
     })
     last_error = None
     for candidate in range(port, port + 12):

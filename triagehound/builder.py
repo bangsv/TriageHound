@@ -733,6 +733,10 @@ class Builder:
 
     def finish(self) -> None:
         self.rule_engine.finalize()
+        # Cross-artifact, statistical and sequence heuristics run last, when
+        # all records and parser-level findings are available.
+        from .analytics import run_advanced_heuristics
+        run_advanced_heuristics(self)
 
     # ------------------------------------------------------------------
     # Handlers

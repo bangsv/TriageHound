@@ -333,6 +333,13 @@ class Graph:
         self.artifacts: dict[str, dict[str, Any]] = {}
         self.warnings: list[str] = []
         self.sources: list[dict[str, Any]] = []
+        # Full MFT catalogue for the MFT Explorer view. Rows are stored as
+        # compact arrays in finalize(); they deliberately stay separate from
+        # normalised artifact records, which are curated and capped for the
+        # timeline table.
+        self.mft_entries: list[list[Any]] = []
+        self.mft_sources: list[dict[str, Any]] = []
+        self._mft_source_index: dict[tuple[str, str], int] = {}
         self.started_at = now_iso()
         self.finished_at: Optional[str] = None
         self.observations = 0
@@ -664,9 +671,24 @@ class Graph:
             else:
                 stat[key] = value
 
+    # -- MFT catalogue -------------------------------------------------
+    def add_mft_entry(self, row: list[Any], *, source: str = "", host: str = "") -> None:
+        """Store one MFTECmd row for the Explorer without creating graph noise."""
+        key = (host.casefold(), source.casefold())
+        source_idx = self._mft_source_index.get(key)
+        if source_idx is None:
+            source_idx = len(self.mft_sources)
+            self._mft_source_index[key] = source_idx
+            self.mft_sources.append({
+                "path": source,
+                "host": host,
+                "label": ntpath.basename(source) or source or "MFT",
+            })
+        self.mft_entries.append([*row, source_idx])
+
     # -- serialisation -------------------------------------------------
     def finalize(self, *, max_nodes: int = 4500, max_timeline: int = 6000,
-                 max_records: int = 20000) -> dict[str, Any]:
+                 max_records: int = 20000, max_mft_catalog: int = 300000) -> dict[str, Any]:
         self.finished_at = now_iso()
         for node in self.nodes.values():
             node["degree"] = 0
@@ -792,7 +814,21 @@ class Graph:
                 f"Таблица артефактов ограничена {max_records} записями; полный граф и находки сохранены."
             )
 
-        return {
+        mft_total = len(self.mft_entries)
+        mft_truncated = False
+        mft_entries = self.mft_entries
+        if max_mft_catalog and mft_total > max_mft_catalog:
+            # Keep the catalogue ordered and predictable. The first entries
+            # are metadata and high-value directories, and the normalised
+            # records still contain every interesting/suspicious MFT file.
+            mft_entries = self.mft_entries[:max_mft_catalog]
+            mft_truncated = True
+            self.warnings.append(
+                f"Каталог MFT ограничен {max_mft_catalog} строками из {mft_total}; "
+                "таблица нормализованных записей и находки сохранены полностью."
+            )
+
+        result = {
             "meta": {
                 "app": "TriageHound",
                 "schema": 2,
@@ -808,6 +844,8 @@ class Graph:
                     "records": len(records),
                     "observations": self.observations,
                     "artifacts": len(self.artifacts),
+                    "mft_entries": len(mft_entries),
+                    "mft_total": mft_total,
                     "pruned_nodes": pruned_nodes,
                     "pruned_edges": pruned_edges,
                 },
@@ -826,4 +864,29 @@ class Graph:
             "artifacts": sorted(self.artifacts.values(), key=lambda a: a["name"]),
             "sources": self.sources,
             "warnings": self.warnings,
+            "mft": mft_entries,
+            "mft_sources": self.mft_sources,
+            "mft_meta": {
+                "schema": [
+                    "entry", "parent", "sequence", "name", "extension", "size",
+                    "in_use", "is_dir", "has_ads", "is_ads",
+                    "created_si", "modified_si", "changed_si", "accessed_si",
+                    "created_fn", "modified_fn", "changed_fn", "accessed_fn",
+                    "flags", "zone_id", "parent_path", "source_index",
+                ],
+                "rows": mft_total,
+                "stored": len(mft_entries),
+                "truncated": mft_truncated,
+            },
         }
+        # IOC index is derived last from the final, pruned graph. Keeping it
+        # server-side makes the Summary consistent between the live UI and the
+        # standalone report and avoids brittle regex extraction in the browser.
+        try:
+            from .iocs import IOC_REVISION, build_ioc_index
+            result["iocs"] = build_ioc_index(result)
+            result["ioc_meta"] = {"revision": IOC_REVISION, "generated_at": now_iso()}
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            self.warnings.append(f"Не удалось построить индекс IOC: {exc}")
+            result["iocs"] = {}
+        return result

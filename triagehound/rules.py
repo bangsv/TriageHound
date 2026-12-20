@@ -81,8 +81,56 @@ CMD_RULES: tuple[tuple[str, str, str, str, str, str], ...] = (
         "critical",
         "T1490",
         "Удаление теневых копий",
-        r"(vssadmin(?:\.exe)?\s+delete\s+shadows|wmic\s+shadowcopy\s+delete|bcdedit.*(?:recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures))",
+        r"(vssadmin(?:\.exe)?\s+(?:delete\s+shadows|resize\s+shadowstorage)|wmic\s+shadowcopy\s+delete|wbadmin\s+delete\s+(?:catalog|systemstatebackup|backup)|bcdedit.*(?:recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures))",
         "Команда удаляет теневые копии или отключает восстановление — типовое действие перед шифрованием.",
+    ),
+    (
+        "event_log_tamper",
+        "high",
+        "T1070.001",
+        "Очистка или отключение журналов событий",
+        r"(wevtutil(?:\.exe)?\s+(?:cl|clear-log|sl\b.*(?:enabled\s*:\s*false|/e:false))|clear-eventlog|remove-eventlog|auditpol(?:\.exe)?\s+.*\/clear\b)",
+        "Команда очищает журнал, отключает его ведение или сбрасывает политику аудита.",
+    ),
+    (
+        "anti_forensics_usn",
+        "high",
+        "T1070.004",
+        "Удаление журнала изменений USN ($J)",
+        r"(fsutil(?:\.exe)?\s+usn\s+deletejournal|fsutil(?:\.exe)?\s+usn\s+delete\s+journal)",
+        "Удаление USN-журнала уничтожает историю создания, переименования и удаления файлов.",
+    ),
+    (
+        "credential_registry_dump",
+        "high",
+        "T1003.002",
+        "Экспорт кустов SAM/SYSTEM/SECURITY",
+        r"reg(?:\.exe)?\s+save\s+(?:hklm|hku|hkcu)\\(?:sam|system|security)\b",
+        "Утилита reg сохраняет кусты реестра, содержащие локальные хеши и ключи для расшифровки секретов.",
+    ),
+    (
+        "credential_ntds_dump",
+        "high",
+        "T1003.003",
+        "Извлечение базы NTDS.dit",
+        r"ntdsutil(?:\.exe)?.*(?:ac\s+i\s+ntds|ifm|create\s+full)",
+        "ntdsutil создаёт теневую копию или экспорт Active Directory (NTDS.dit) для извлечения учётных данных.",
+    ),
+    (
+        "msiexec_remote",
+        "high",
+        "T1218.007",
+        "Запуск удалённого MSI через msiexec",
+        r"msiexec(?:\.exe)?.*https?://",
+        "msiexec загружает и устанавливает пакет по URL — распространённый способ доставки полезной нагрузки.",
+    ),
+    (
+        "forfiles_shell",
+        "high",
+        "T1202",
+        "Запуск интерпретатора через forfiles",
+        r"forfiles(?:\.exe)?.*(?:cmd(?:\.exe)?|powershell|pwsh).*(?:\/c|-c|invoke)",
+        "Forfiles используется как прокси для запуска cmd/PowerShell в обход ограничений на дочерние процессы.",
     ),
     (
         "defense_tamper_cmd",
@@ -169,7 +217,49 @@ PS_PATTERNS: tuple[tuple[str, int, str], ...] = (
     (r"`[a-z]", 1, "backtick obfuscation"),
     (r"\[char\]|\-join|\[convert\]::frombase64", 1, "string obfuscation"),
     (r"lsass|minidump|comsvcs", 4, "credential dumping"),
+    (r"amsiinitfailed|amsiutils|amsi\.dll", 4, "AMSI bypass"),
+    (r"set-mppreference.*(?:disable|exclusion)|add-mppreference.*exclusion", 3, "Defender exclusion"),
+    (r"clear-eventlog|remove-eventlog|wevtutil\s+(?:cl|clear-log)|fsutil\s+usn\s+deletejournal", 3, "log/audit tampering"),
     (r"vssadmin|bcdedit|wevtutil|schtasks|sc\s+create|reg\s+add|net\s+user", 2, "system discovery/persistence"),
+)
+
+OFFICE_PARENTS = {
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "mspub.exe",
+    "msaccess.exe", "visio.exe", "onenote.exe", "wordpad.exe",
+}
+WEB_SERVER_PARENTS = {
+    "w3wp.exe", "httpd.exe", "apache.exe", "nginx.exe", "php-cgi.exe",
+    "tomcat.exe", "tomcat7.exe", "tomcat8.exe", "tomcat9.exe", "coldfusion.exe",
+}
+SERVICE_PARENTS = {"spoolsv.exe", "sqlservr.exe", "msdtc.exe", "dllhost.exe"}
+INTERPRETER_CHILDREN = {
+    "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+    "installutil.exe", "msbuild.exe",
+}
+WEB_SHELL_CHILDREN = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "certutil.exe", "whoami.exe",
+    "net.exe", "wscript.exe", "cscript.exe", "mshta.exe",
+}
+MFT_EXEC_EXTS = {
+    ".exe", ".dll", ".scr", ".com", ".cpl", ".msi", ".ps1", ".psm1", ".bat",
+    ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".lnk", ".pif",
+}
+MFT_SUSPICIOUS_NAME = re.compile(
+    r"(?:msedgeupdate|edgeupdate\.lnk|^cv_|payload|ransom|lockbit|encrypt(?:or)?|"
+    r"revshell|reverse[_-]?shell|mimikatz|psexec|meterpreter|beacon)",
+    re.IGNORECASE,
+)
+MFT_DELETED_NAME = re.compile(
+    r"^(?:msedgeupdate(?:\.[a-z0-9]+)?|edgeupdate\.lnk|cv_[^\\]+|payload(?:[._-][^\\]*)?|"
+    r"ransom[^\\]*|lockbit[^\\]*|revshell[^\\]*|reverse[_-]?shell[^\\]*|"
+    r"mimikatz[^\\]*|psexec[^\\]*|meterpreter[^\\]*|beacon(?:[._-][^\\]*)?)$",
+    re.IGNORECASE,
+)
+STARTUP_PATH = re.compile(
+    r"\\(?:users\\[^\\]+\\appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup|"
+    r"programdata\\microsoft\\windows\\start menu\\programs\\startup)\\[^\\]+$",
+    re.IGNORECASE,
 )
 
 
@@ -236,6 +326,8 @@ class RuleEngine:
             if text:
                 self._command_patterns(obs, ctx, text)
             self._process_heuristics(obs, ctx, binary, text)
+            if action == "PROCESS_START":
+                self._parent_child(obs, ctx, binary_low)
 
         if obs.artifact in {"LNK", "JumpList"}:
             self._lnk(obs, ctx)
@@ -454,6 +546,54 @@ class RuleEngine:
                 mitre=["T1204", "T1547"],
                 recommendation="Проверить происхождение файла, родительский процесс, подпись и сетевую активность.",
                 dedupe=f"userwritable|{node}",
+            )
+
+    def _parent_child(self, obs: "Observation", ctx: dict[str, Any], child: str) -> None:
+        """Detect high-signal process lineage (Office/web/service -> shell)."""
+        parent = basename(obs.parent or "").casefold()
+        if not parent or parent == child:
+            return
+        parent_path = str(obs.parent or "")
+        child_path = str(ctx.get("path") or obs.path or child)
+        nodes = [ctx.get("binary_id"), ctx.get("parent_id"), ctx.get("user_id"), ctx.get("host_id")]
+        dedupe = f"lineage|{obs.host}|{parent}|{child}|{obs.user}|{ctx.get('binary_id')}"
+        command = truncate(obs.cmdline or "", 500)
+        if parent in OFFICE_PARENTS and child in INTERPRETER_CHILDREN:
+            self._finding(
+                "office_spawns_shell", "high",
+                "Office-приложение породило интерпретатор или LOLBin",
+                f"{parent} запустил {child}: {child_path}. "
+                "Документы и письма Office не должны напрямую запускать cmd/PowerShell/mshta; "
+                "это классический признак выполнения макроса или эксплуатации документа."
+                + (f" Команда: {command}" if command else ""),
+                obs, ctx, nodes=nodes,
+                mitre=["T1204.002", "T1059", "T1218"],
+                recommendation="Проверить документ, письмо и макросы; изолировать хост и собрать дочерние процессы и сетевые соединения.",
+                dedupe=dedupe,
+            )
+        elif parent in WEB_SERVER_PARENTS and child in WEB_SHELL_CHILDREN:
+            self._finding(
+                "webserver_spawns_shell", "high",
+                "Веб-сервер породил командный процесс",
+                f"{parent} ({parent_path}) запустил {child}: {child_path}. "
+                "Появление командной оболочки под веб-сервером характерно для web shell или эксплуатации приложения."
+                + (f" Команда: {command}" if command else ""),
+                obs, ctx, nodes=nodes,
+                mitre=["T1505.003", "T1059"],
+                recommendation="Проверить access-логи и файлы веб-приложения, найти загруженный shell и изолировать сервер.",
+                dedupe=dedupe,
+            )
+        elif parent in SERVICE_PARENTS and child in WEB_SHELL_CHILDREN:
+            self._finding(
+                "service_spawns_shell", "high",
+                "Служба породила интерпретатор",
+                f"Системная служба {parent} запустила {child}: {child_path}. "
+                "Для spoolsv/SQL Server/DCOM это нетипично и может указывать на эксплуатацию уязвимости или web shell."
+                + (f" Команда: {command}" if command else ""),
+                obs, ctx, nodes=nodes,
+                mitre=["T1068", "T1059", "T1505"],
+                recommendation="Проверить исправления службы, её дочерние процессы, журнал приложений и файлы в каталогах службы.",
+                dedupe=dedupe,
             )
 
     def _service(self, obs: "Observation", ctx: dict[str, Any]) -> None:
@@ -760,6 +900,7 @@ class RuleEngine:
     def finalize(self) -> None:
         self._flush_failed_logons()
         self._flush_discovery()
+        self._flush_mft()
 
     def _flush_failed_logons(self) -> None:
         window = timedelta(minutes=10)
@@ -805,3 +946,126 @@ class RuleEngine:
                     timestamp=start.isoformat().replace("+00:00", "Z"),
                 )
                 break
+
+    def _flush_mft(self) -> None:
+        """High-signal findings from the complete MFT catalogue.
+
+        These checks deliberately do not fire on every ``SI<FN`` row: copies
+        and archive extraction routinely preserve old $STANDARD_INFORMATION
+        timestamps, which makes a blanket "timestomp" rule unusable in triage.
+        The Explorer surfaces SI<FN as an attribute, while findings are
+        reserved for names, Startup placement and deleted payload indicators.
+        """
+        sources = self.g.mft_sources
+        counts = {"startup": 0, "name": 0, "deleted": 0, "zone": 0, "double_ext": 0}
+        caps = {"startup": 80, "name": 80, "deleted": 80, "zone": 80, "double_ext": 80}
+        host_cache: dict[str, str] = {}
+        exec_exts = MFT_EXEC_EXTS
+        double_ext = re.compile(r"\.(?:pdf|docx?|xlsx?|pptx?|jpe?g|png|txt|zip|rar|7z)(?:\.|$)", re.IGNORECASE)
+        benign_installers = re.compile(
+            r"^(?:setup|setup64|install|installer|update|updater|uninstall|unins\d*|"
+            r"vcredist|vc_redist|msedge|microsoftedge|onedrive|discord|kape|winrar|7z|"
+            r"python|code|teams|slack|zoom|chrome|firefox|notepad\+\+|git-|node-|"
+            r"directx|dxsetup|dotnet|ndp\d|windowsdesktop-runtime)",
+            re.IGNORECASE,
+        )
+        for row in self.g.mft_entries:
+            try:
+                entry = row[0]
+                name = str(row[3] or "")
+                ext = str(row[4] or "").casefold()
+                in_use = bool(row[6])
+                is_dir = bool(row[7])
+                is_ads = bool(row[9])
+                flags = str(row[18] or "")
+                zone = str(row[19] or "")
+                parent_path = str(row[20] or "").replace("/", "\\")
+                source_idx = int(row[21])
+                source = sources[source_idx] if 0 <= source_idx < len(sources) else {}
+            except (IndexError, TypeError, ValueError):
+                continue
+            if not name or is_dir or is_ads:
+                continue
+            host = str(source.get("host") or "")
+            source_path = str(source.get("path") or "")
+            display = (parent_path.rstrip("\\") + "\\" + name).replace("\\.\\", "\\") if parent_path else name
+            low = display.casefold()
+            low_name = name.casefold()
+            created = to_iso(row[10] or row[14]) or None
+            timestamp = created or to_iso(row[11] or row[15]) or None
+
+            def finding(rule: str, key: str, severity: str, title: str, description: str,
+                        *, mitre: list[str], recommendation: str) -> None:
+                if counts[key] >= caps[key]:
+                    return
+                counts[key] += 1
+                if host and host not in host_cache:
+                    host_cache[host] = self.b.ensure_host(host)
+                self.g.add_finding(
+                    rule, severity, title, description,
+                    node_ids=[host_cache.get(host, "")],
+                    evidence={"artifact": "MFT", "timestamp": timestamp, "source": source_path,
+                              "details": f"MFT entry {entry} · {display} · {flags or 'flags: —'}"},
+                    mitre=mitre, recommendation=recommendation,
+                    dedupe_key=f"{rule}|{host.casefold()}|{entry}|{display.casefold()}",
+                    timestamp=timestamp,
+                )
+
+            if in_use and ext in exec_exts:
+                if STARTUP_PATH.search(display) and low_name != "desktop.ini":
+                    suspicious = bool(MFT_SUSPICIOUS_NAME.search(low_name))
+                    finding(
+                        "mft_startup_file", "startup", "high" if suspicious else "medium",
+                        "MFT: файл в папке автозагрузки",
+                        f"В папке Startup присутствует файл «{name}» ({display}). "
+                        "Содержимое папки автозагрузки запускается при входе пользователя."
+                        + (" Имя совпадает с известным паттерном полезной нагрузки." if suspicious else ""),
+                        mitre=["T1547.001"],
+                        recommendation="Проверить содержимое файла/ярлыка и его происхождение; сопоставить с Run-ключами и журналом 4688.",
+                    )
+                is_bidi = bool(re.search(r"[\u202a-\u202e\u2066-\u2069]", name))
+                has_trailing = name != name.rstrip(" .")
+                if is_bidi or has_trailing:
+                    finding(
+                        "mft_suspicious_filename", "name", "high" if is_bidi else "medium",
+                        "MFT: подозрительное имя файла",
+                        f"Имя «{name}» использует "
+                        + ("невидимые управляющие Unicode-символы (Bidi/RLO) для маскировки расширения."
+                           if is_bidi else "завершающие пробелы или точки, что может скрывать реальное расширение."),
+                        mitre=["T1036.005", "T1036.006"],
+                        recommendation="Показать имя в hex/Unicode, проверить реальное расширение и запуск файла.",
+                    )
+                if low_name.endswith(".lnk") or ext in {".exe", ".scr", ".js", ".hta", ".vbs", ".bat", ".cmd", ".ps1"}:
+                    if any(marker in low for marker in ("\\temp\\", "\\downloads\\", "\\startup\\", "\\users\\public\\")) \
+                            and double_ext.search(name[:-len(ext)] if ext else name):
+                        finding(
+                            "mft_double_extension", "double_ext", "high",
+                            "MFT: двойное расширение исполняемого файла",
+                            f"Файл «{name}» маскируется под документ или изображение, "
+                            f"но фактически имеет расширение {ext}.",
+                            mitre=["T1036.007", "T1204.002"],
+                            recommendation="Проверить файл в изолированной среде, его Zone.Identifier, родительский архив/письмо и запуск.",
+                        )
+                if zone and any(marker in low for marker in ("\\temp\\", "\\downloads\\", "\\startup\\", "\\users\\public\\")) \
+                        and not benign_installers.match(low_name):
+                    finding(
+                        "mft_zone_payload", "zone", "medium",
+                        "MFT: загруженный из сети файл в пользовательском каталоге",
+                        f"Файл «{name}» имеет Zone.Identifier и расширение {ext}. "
+                        "Он был получен из сети или извлечён из загруженного контейнера.",
+                        mitre=["T1204.002", "T1105"],
+                        recommendation="Проверить источник загрузки, хеш, подпись и факт запуска; не открывать вне песочницы.",
+                    )
+            elif (not in_use and ext in exec_exts and MFT_DELETED_NAME.search(low_name)
+                  and any(marker in low for marker in
+                          ("\\users\\", "\\temp\\", "\\downloads\\", "\\startup\\", "\\users\\public\\", "\\programdata\\"))
+                  and not any(marker in low for marker in
+                              ("\\winsxs\\", "\\servicing\\", "\\windows\\system32\\", "\\microsoft\\edgeupdate\\"))):
+                finding(
+                    "mft_deleted_suspicious_file", "deleted", "high",
+                    "MFT: удалённый исполняемый файл с подозрительным именем",
+                    f"В MFT найден удалённый файл «{name}» (entry {entry}) по пути {display}. "
+                    "Имя совпадает с вредоносной полезной нагрузкой или средством атакующего.",
+                    mitre=["T1070.004", "T1105"],
+                    recommendation="Попытаться восстановить файл из $MFT/$UsnJrnl или образа, проверить предшествующее создание и запуск.",
+                )

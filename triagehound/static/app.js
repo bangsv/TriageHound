@@ -108,6 +108,13 @@
     BITS: 'BITS', SHARE: 'Ресурс', FIREWALL_RULE: 'Firewall',
     VISITED: 'Посещение', DOWNLOADED: 'Скачивание', OBSERVED: 'Файл',
   };
+  // Compact column order used by graph.mft (see mft_meta.schema).
+  const MFT_COL = {
+    entry: 0, parent: 1, seq: 2, name: 3, ext: 4, size: 5, inUse: 6, isDir: 7,
+    hasAds: 8, isAds: 9, createdSi: 10, modifiedSi: 11, changedSi: 12, accessedSi: 13,
+    createdFn: 14, modifiedFn: 15, changedFn: 16, accessedFn: 17, flags: 18,
+    zone: 19, parentPath: 20, source: 21,
+  };
 
   const state = {
     data: null,
@@ -116,7 +123,18 @@
     adjacency: new Map(), findingsByNode: new Map(), recordsByNode: new Map(),
     artifactType: '', artifactHost: '', artifactAction: '', artifactSource: '',
     artifactQuery: '', recordLimit: 160, nodeFilter: '', sourceQuery: '',
-    workbench: { rows: [], columns: [], source: '', artifact: '', query: '', sort: 'time_desc', flagged: false, limit: 1200, filters: {}, widths: {}, selected: '' },
+    workbench: {
+      rows: [], columns: [], source: '', artifact: '', query: '', sort: 'time_desc',
+      flagged: false, limit: 1200, filters: {}, widths: {}, selected: '',
+      mode: 'table', modes: { table: true, mft: false, groups: true, cards: false },
+      groupBy: '', groupInitKey: '', collapsedGroups: new Set(), groupLimit: 60, cardLimit: 400,
+    },
+    mftEntries: [], mftSources: [], mftMeta: {}, mftIndex: null, mftStats: null,
+    mftExplorer: {
+      initialized: false, expanded: new Set(), selected: -1, currentDir: -1,
+      treeLimit: 800, listLimit: 400, searchLimit: 400, inUseOnly: false,
+      dirsOnly: false, hideSystem: false, sort: 'name',
+    },
     navStack: [],
     restoringNav: false,
     kindEnabled: {},
@@ -147,8 +165,9 @@
     treeEdges: [],
     treeSearch: '',
     treeAllLinks: false,
-    iocSection: 'ips',
+    iocSection: 'overview',
     iocQuery: '',
+    iocPublicOnly: false,
     iocData: null,
     iocSelected: '',
     keyProcessIds: new Set(),
@@ -196,6 +215,11 @@
     state.artifacts = data.artifacts || [];
     state.sources = data.sources || [];
     state.warnings = data.warnings || [];
+    state.mftEntries = Array.isArray(data.mft) ? data.mft : [];
+    state.mftSources = data.mft_sources || [];
+    state.mftMeta = data.mft_meta || {};
+    state.mftIndex = null;
+    state.mftStats = null;
     buildIndexes();
     buildIOCIndex();
     state.keyProcessIds = new Set(
@@ -280,7 +304,7 @@
       all.innerHTML = '<span class="host-dot"></span>Все хосты';
       $('hostChips').appendChild(all);
     }
-    hosts.slice(0, 3).forEach(h => {
+    hosts.forEach(h => {
       const b = document.createElement('button');
       b.className = 'host-chip' + (hosts.length === 1 ? ' active' : '');
       b.dataset.host = h;
@@ -288,13 +312,7 @@
       b.title = h;
       $('hostChips').appendChild(b);
     });
-    if (hosts.length > 3) {
-      const more = document.createElement('span');
-      more.className = 'host-chip';
-      more.textContent = `+${hosts.length - 3}`;
-      more.title = hosts.slice(3).join(', ');
-      $('hostChips').appendChild(more);
-    }
+    $('hostChips').title = hosts.join(', ');
   }
 
   function renderKindFilters() {
@@ -493,17 +511,79 @@
     return col.get ? col.get(record) : wbValue(record, col.key);
   }
 
+  // A column filter is an expression: `значение1 | значение2 | !исключить1`.
+  // Positive tokens are OR-ed inside one column, negative tokens must all be
+  // absent, and different columns are AND-ed. `exclude` is the mode for the
+  // next value selected from a dropdown (or appended by the UI).
+  function wbFilterState(key) {
+    const raw = state.workbench.filters?.[key];
+    if (raw && typeof raw === 'object') {
+      return { value: String(raw.value ?? ''), exclude: !!raw.exclude };
+    }
+    return { value: String(raw ?? ''), exclude: false };
+  }
+
+  function wbParseFilter(value) {
+    const includes = [];
+    const excludes = [];
+    for (const part of String(value ?? '').split('|')) {
+      let token = part.trim();
+      if (!token) continue;
+      const negative = token.startsWith('!');
+      if (negative) token = token.slice(1).trim();
+      if (!token) continue;
+      (negative ? excludes : includes).push(token);
+    }
+    return { includes, excludes };
+  }
+
+  function wbRawFilterTokens(value) {
+    return String(value ?? '').split('|').map(t => t.trim()).filter(Boolean);
+  }
+
+  function wbAddFilterToken(key, value, exclude) {
+    const clean = String(value ?? '').replace(/\|/g, ' ').trim();
+    if (!clean) return;
+    const f = wbFilterState(key);
+    const tokens = wbRawFilterTokens(f.value);
+    const wanted = (exclude ? '!' : '') + clean.toLowerCase();
+    if (!tokens.some(t => t.toLowerCase() === wanted)) tokens.push((exclude ? '!' : '') + clean);
+    state.workbench.filters[key] = { value: tokens.join(' | '), exclude: f.exclude };
+  }
+
+  function wbRemoveFilterToken(key, tokenIndex) {
+    const f = wbFilterState(key);
+    const tokens = wbRawFilterTokens(f.value);
+    if (tokenIndex >= 0 && tokenIndex < tokens.length) tokens.splice(tokenIndex, 1);
+    if (tokens.length) state.workbench.filters[key] = { value: tokens.join(' | '), exclude: f.exclude };
+    else delete state.workbench.filters[key];
+  }
+
+  function wbFilterIsActive(key) {
+    const parsed = wbParseFilter(wbFilterState(key).value);
+    return parsed.includes.length > 0 || parsed.excludes.length > 0;
+  }
+
+  function wbHasFilters() {
+    return Object.keys(state.workbench.filters || {}).some(wbFilterIsActive);
+  }
+
   function wbFilteredRows() {
     const wb = state.workbench;
     const q = wb.query.trim().toLowerCase();
-    const filterEntries = Object.entries(wb.filters || {}).filter(([, v]) => String(v || '').trim());
+    const filterEntries = Object.keys(wb.filters || {}).filter(wbFilterIsActive)
+      .map(key => ({ key, parsed: wbParseFilter(wbFilterState(key).value) }));
     let rows = wb.rows.filter(r => !wb.flagged || (r.finding_ids || []).length);
     if (q) rows = rows.filter(r => recordSearchText(r).includes(q));
     if (filterEntries.length) {
-      rows = rows.filter(r => filterEntries.every(([key, value]) => {
+      rows = rows.filter(r => filterEntries.every(({ key, parsed }) => {
         const col = wb.columns.find(c => c.key === key);
         const text = String(wbColumnValue(r, col || { key }) ?? '').toLowerCase();
-        return text.includes(String(value).toLowerCase());
+        // OR among positive values of one column; every negative value must
+        // be absent. Different columns are combined with AND.
+        if (parsed.includes.length && !parsed.includes.some(v => text.includes(v.toLowerCase()))) return false;
+        if (parsed.excludes.some(v => text.includes(v.toLowerCase()))) return false;
+        return true;
       }));
     }
     const sort = wb.sort;
@@ -529,17 +609,40 @@
     $('wbHead').innerHTML = `<tr>${cols.map(c =>
       `<th data-wb-sort="${esc(c.key)}" title="Сортировать">${esc(c.label)}${wb.sort.startsWith(c.key) ? (wb.sort.endsWith('asc') ? ' ↑' : ' ↓') : ''}<span class="wb-resize" data-wb-resize="${esc(c.key)}" title="Потянуть для изменения ширины"></span></th>`
     ).join('')}</tr><tr class="wb-filter-row">${cols.map(c => {
-      const current = wb.filters?.[c.key] || '';
+      const f = wbFilterState(c.key);
+      const parsed = wbParseFilter(f.value);
       const values = [...new Set(wb.rows.map(r => String(wbColumnValue(r, c) ?? '')).filter(v => v && v !== '—'))];
+      const modeTitle = f.exclude ? 'Следующее значение: исключить (нажмите, чтобы включить)' : 'Следующее значение: включить (нажмите, чтобы исключить)';
+      const modeBtn = `<button type="button" class="wb-filter-mode ${f.exclude ? 'is-exclude' : ''}" data-wb-filter-mode="${esc(c.key)}" title="${modeTitle}" aria-label="${modeTitle}">${f.exclude ? '≠' : '='}</button>`;
+      const count = parsed.includes.length + parsed.excludes.length;
       if (values.length > 0 && values.length <= 14 && !['path', 'cmdline', 'title'].includes(c.key)) {
-        return `<th><select class="wb-filter" data-wb-filter="${esc(c.key)}" title="Фильтр: ${esc(c.label)}">
-          <option value="">Все</option>${values.sort((a, b) => a.localeCompare(b, 'ru')).map(v =>
-            `<option value="${esc(v)}"${v === current ? ' selected' : ''}>${esc(short(v, 30))}</option>`).join('')}
-        </select></th>`;
+        return `<th><div class="wb-filter-cell ${f.exclude ? 'is-exclude' : ''}">${modeBtn}<select class="wb-filter" data-wb-filter="${esc(c.key)}" title="Добавить условие: ${esc(c.label)}. Уже задано: ${count}">
+          <option value="">${count ? `+ условие (${count})` : 'Все'}</option>${values.sort((a, b) => a.localeCompare(b, 'ru')).map(v =>
+            `<option value="${esc(v)}">${esc(short(v, 30))}</option>`).join('')}
+        </select></div></th>`;
       }
-      return `<th><input class="wb-filter" data-wb-filter="${esc(c.key)}" value="${esc(current)}" placeholder="фильтр…" title="Фильтр: ${esc(c.label)}" autocomplete="off"></th>`;
+      return `<th><div class="wb-filter-cell wb-filter-text"><input class="wb-filter" data-wb-filter="${esc(c.key)}" value="${esc(f.value)}" placeholder="знач.1 | знач.2 | !исключить" title="Несколько значений через |. Положительные — ИЛИ, с ! — исключить. Пример: MFT | USN | !MFT (ADS)" autocomplete="off"></div></th>`;
     }).join('')}</tr>`;
-    $('wbClearFilters').hidden = !Object.values(wb.filters || {}).some(v => String(v || '').trim());
+    $('wbClearFilters').hidden = !wbHasFilters();
+  }
+
+  function renderWorkbenchActiveFilters() {
+    const wb = state.workbench;
+    const chips = [];
+    for (const key of Object.keys(wb.filters || {})) {
+      const f = wbFilterState(key);
+      const col = wb.columns.find(c => c.key === key);
+      wbRawFilterTokens(f.value).forEach((token, idx) => {
+        const negative = token.startsWith('!');
+        const value = (negative ? token.slice(1) : token).trim();
+        if (!value) return;
+        chips.push(`<button type="button" class="wb-filter-chip ${negative ? 'exclude' : ''}" data-wb-filter-remove="${esc(key)}" data-wb-filter-token="${idx}" title="Убрать условие">
+          <b>${esc(col?.label || key)}</b> ${negative ? 'НЕ содержит' : 'содержит'} «${esc(short(value, 34))}» <span>×</span></button>`);
+      });
+    }
+    $('wbActiveFilters').innerHTML = chips.length
+      ? `<span class="wb-filter-caption">УСЛОВИЯ (И):</span>${chips.join('')}`
+      : '';
   }
 
   function renderWorkbenchDetail() {
@@ -582,6 +685,18 @@
     </div>`;
   }
 
+  function renderWbStats(rows) {
+    const times = rows.map(r => r.timestamp).filter(Boolean).sort();
+    const flagged = rows.filter(r => (r.finding_ids || []).length).length;
+    $('wbStats').innerHTML = `
+      <span class="wb-stat"><b>${fmtNum(rows.length)}</b> записей</span>
+      ${flagged ? `<span class="wb-stat wb-stat-flag"><b>${fmtNum(flagged)}</b> инцидентных</span>` : ''}
+      <span class="wb-stat"><b>${fmtNum(new Set(rows.map(r => r.event_id).filter(Boolean)).size)}</b> EventID</span>
+      <span class="wb-stat"><b>${fmtNum(new Set(rows.map(r => r.user).filter(Boolean)).size)}</b> пользователей</span>
+      <span class="wb-stat"><b>${fmtNum(new Set(rows.map(r => r.host).filter(Boolean)).size)}</b> хостов</span>
+      ${times.length ? `<span class="wb-stat">${esc(fmtTime(times[0]))} → ${esc(fmtTime(times[times.length - 1]))}</span>` : ''}`;
+  }
+
   function renderWorkbenchBody() {
     const wb = state.workbench;
     const rows = wbFilteredRows();
@@ -599,21 +714,218 @@
         return `<td class="${c.cls || ''}" title="${esc(text)}">${esc(text)}</td>`;
       }).join('')}</tr>`;
     }).join('') || `<tr><td colspan="${cols.length || 1}" class="wb-empty">Записей не найдено.</td></tr>`;
-    const times = rows.map(r => r.timestamp).filter(Boolean).sort();
     $('wbCount').textContent = `${fmtNum(rows.length)} записей${rows.length > shown.length ? ` · показано ${fmtNum(shown.length)}` : ''}`;
     $('wbMore').hidden = rows.length <= shown.length;
-    $('wbClearFilters').hidden = !Object.values(wb.filters || {}).some(v => String(v || '').trim());
+    $('wbClearFilters').hidden = !wbHasFilters();
+    renderWbStats(rows);
+    renderWorkbenchDetail();
+  }
+
+  function applyWbModeUI() {
+    const wb = state.workbench;
+    const mode = wb.mode || 'table';
+    const kicker = document.querySelector('#workbenchModal .wb-head .modal-kicker');
+    if (kicker) {
+      kicker.textContent = mode === 'mft' ? 'ARTIFACT WORKBENCH // MFT EXPLORER'
+        : mode === 'groups' ? 'ARTIFACT WORKBENCH // GROUPED VIEW'
+        : mode === 'cards' ? 'ARTIFACT WORKBENCH // PROGRAM CARDS'
+        : 'ARTIFACT WORKBENCH // NORMALIZED TABLE';
+    }
+    $('wbTableWrap').hidden = mode !== 'table';
+    $('wbMft').hidden = mode !== 'mft';
+    $('wbGroups').hidden = mode !== 'groups';
+    $('wbCards').hidden = mode !== 'cards';
+    document.querySelectorAll('#wbViewSwitch [data-wb-mode]').forEach(btn => {
+      const available = !!wb.modes?.[btn.dataset.wbMode];
+      btn.hidden = !available;
+      btn.classList.toggle('active', btn.dataset.wbMode === mode);
+    });
+    const usesRows = mode !== 'mft';
+    document.querySelectorAll('.wb-table-only').forEach(el => { el.hidden = !usesRows; });
+    $('wbActiveFilters').hidden = !usesRows;
+    $('wbSearch').placeholder = mode === 'mft'
+      ? 'Поиск по имени, пути, расширению, MFT entry, flags…'
+      : mode === 'cards' ? 'Поиск по программе, пути, издателю, версии…'
+      : mode === 'groups' ? 'Поиск по всем полям, затем группировка…'
+      : 'Поиск по всем полям, EventID, пути, команде…';
+    $('wbHint').textContent = mode === 'mft'
+      ? '▸/▾ раскрывает каталог · клик по строке показывает запись MFT'
+      : mode === 'cards' ? 'карточки уникальных программ · клик открывает запись'
+      : mode === 'groups' ? 'клик по группе сворачивает её · клик по строке открывает запись'
+      : 'клик по строке → полная карточка записи';
+  }
+
+  function defaultGroupBy(rows) {
+    const uniq = key => new Set(rows.map(r => String(r[key] || '')).filter(Boolean)).size;
+    if (rows.some(r => r.artifact === 'Event Log (EVTX)') && uniq('event_id') >= 2) return 'event_id';
+    if (uniq('artifact') > 1) return 'artifact';
+    if (rows.some(r => r.artifact.startsWith('Registry')) && uniq('action') >= 2) return 'action';
+    if (uniq('event_id') >= 2) return 'event_id';
+    if (rows.some(r => r.artifact === 'USN Journal')) return 'day';
+    if (rows.some(r => r.artifact === 'MFT')) return 'parent';
+    if (uniq('user') >= 2) return 'user';
+    return 'day';
+  }
+
+  function wbGroupValue(record, key) {
+    if (key === 'event_id') return `EventID ${record.event_id || '—'}${record.channel ? ' · ' + record.channel : ''}`;
+    if (key === 'action') return ACTION_RU[record.action] || record.action || '—';
+    if (key === 'day') return (record.timestamp || '').slice(0, 10) || 'без даты';
+    if (key === 'path') return record.path || record.path2 || record.title || '—';
+    if (key === 'parent') {
+      const p = record.path || record.path2 || '';
+      return p ? p.replace(/[\\/][^\\/]+$/, '') || p : '—';
+    }
+    return String(record[key] ?? '') || '—';
+  }
+
+  function renderWorkbenchGroups() {
+    const wb = state.workbench;
+    const rows = wbFilteredRows();
+    const key = wb.groupBy || defaultGroupBy(wb.rows);
+    wb.groupBy = key;
+    const groupDefs = [
+      ['event_id', 'EventID / канал'], ['artifact', 'Артефакт'], ['action', 'Событие'],
+      ['host', 'Хост'], ['user', 'Пользователь'], ['process', 'Процесс'],
+      ['day', 'День'], ['path', 'Путь'], ['parent', 'Каталог'],
+    ];
+    const groups = new Map();
+    for (const r of rows) {
+      const value = wbGroupValue(r, key);
+      if (!groups.has(value)) groups.set(value, { value, label: value, rows: [], flagged: 0, risk: 0, first: '', last: '' });
+      const g = groups.get(value);
+      g.rows.push(r);
+      if ((r.finding_ids || []).length) g.flagged += 1;
+      g.risk = Math.max(g.risk, Number(r.risk || 0));
+      if (r.timestamp && (!g.first || r.timestamp < g.first)) g.first = r.timestamp;
+      if (r.timestamp && (!g.last || r.timestamp > g.last)) g.last = r.timestamp;
+    }
+    const list = [...groups.values()].sort((a, b) =>
+      (b.rows.length - a.rows.length) || (b.flagged - a.flagged) || (b.risk - a.risk) ||
+      String(a.label).localeCompare(String(b.label), 'ru'));
+    if (wb.groupInitKey !== key) {
+      wb.groupInitKey = key;
+      // Open the largest groups first; keep the long tail collapsed so large
+      // EVTX/USN tables remain scannable.
+      wb.collapsedGroups = new Set(list.slice(6).map(g => g.value));
+    }
+    wb.currentGroups = list;
+    const limit = wb.groupLimit || 60;
+    const shownGroups = list.slice(0, 300);
+    $('wbGroups').innerHTML = `<div class="wb-alt-toolbar">
+      <label for="wbGroupBy">ГРУППИРОВАТЬ ПО</label>
+      <select id="wbGroupBy" class="av-select">${groupDefs.map(([k, label]) =>
+        `<option value="${k}"${k === key ? ' selected' : ''}>${label}</option>`).join('')}</select>
+      <span class="wb-alt-note">${fmtNum(list.length)} групп · ${fmtNum(rows.length)} записей · строк в группе до ${limit}</span>
+    </div>
+    <div class="wb-groups">${shownGroups.map(g => {
+      const idx = wb.currentGroups.indexOf(g);
+      const collapsed = wb.collapsedGroups.has(g.value);
+      const shown = g.rows.slice(0, limit);
+      return `<section class="wb-group ${collapsed ? 'collapsed' : ''}">
+        <button type="button" class="wb-group-head" data-wb-group-toggle="${idx}" aria-expanded="${!collapsed}">
+          <span class="wb-group-caret">${collapsed ? '▸' : '▾'}</span>
+          <span class="wb-group-name">${esc(g.label)}</span>
+          <span class="wb-group-count">${fmtNum(g.rows.length)}</span>
+          ${g.flagged ? `<span class="wb-group-flag">● ${fmtNum(g.flagged)}</span>` : ''}
+          <span class="wb-group-range">${esc(fmtTime(g.first, false))}${g.last && g.last !== g.first ? ' → ' + esc(fmtTime(g.last, false)) : ''}</span>
+        </button>
+        ${collapsed ? '' : `<div class="wb-group-body">${shown.map(r => {
+          const sev = SEV[r.severity] || SEV.info;
+          return `<button type="button" class="wb-group-row ${wb.selected === r.id ? 'selected' : ''}" data-record="${r.id}">
+            <span class="wb-group-time">${esc(fmtTime(r.timestamp, true).slice(11) || '—')}</span>
+            <span class="wb-group-main"><b>${esc(r.title || ACTION_RU[r.action] || r.action)}</b><small>${esc(short(r.summary || r.path || r.cmdline || '—', 230))}</small></span>
+            <span class="wb-group-meta">${r.host ? esc(r.host) : ''}${r.user ? ' · ' + esc(r.user) : ''}</span>
+            <span class="wb-group-risk" style="color:${(r.finding_ids || []).length ? sev.color : 'var(--faint)'}">${(r.finding_ids || []).length ? '● ' : ''}${esc(r.risk || 0)}</span>
+          </button>`;
+        }).join('')}${g.rows.length > shown.length ? `<div class="wb-group-more">Показаны первые ${fmtNum(shown.length)} из ${fmtNum(g.rows.length)}. Уточните поиск или используйте таблицу с фильтрами.</div>` : ''}</div>`}
+      </section>`;
+    }).join('')}</div>${list.length > shownGroups.length ? `<div class="wb-alt-note wb-alt-more">Показаны первые ${shownGroups.length} групп из ${fmtNum(list.length)}. Используйте поиск или таблицу.</div>` : ''}`;
+    $('wbCount').textContent = `${fmtNum(rows.length)} записей · ${fmtNum(list.length)} групп`;
+    $('wbMore').hidden = true;
+    $('wbClearFilters').hidden = !wbHasFilters();
+    renderWbStats(rows);
+    renderWorkbenchDetail();
+  }
+
+  function isInventoryArtifact(name) {
+    return /^Prefetch$/.test(name) || /^Amcache/.test(name) || name === 'ShimCache' || name === 'ShimCache / AppCompatCache';
+  }
+
+  function renderWorkbenchCards() {
+    const wb = state.workbench;
+    const rows = wbFilteredRows();
+    const groups = new Map();
+    for (const r of rows) {
+      const attrs = r.attrs || {};
+      const path = String(r.path || attrs.path || attrs.FullPath || attrs.full_path || r.process || r.name || r.title || r.id);
+      const key = path.toLowerCase();
+      if (!groups.has(key)) groups.set(key, { key, path, rows: [], best: r, first: '', last: '', risk: 0 });
+      const g = groups.get(key);
+      g.rows.push(r);
+      const risk = Number(r.risk || 0);
+      const rtime = r.timestamp || '';
+      if (risk > g.risk || (risk === g.risk && (r.finding_ids || []).length > (g.best.finding_ids || []).length) ||
+          (risk === g.risk && rtime > (g.best.timestamp || ''))) { g.best = r; g.risk = risk; }
+      if (rtime && (!g.first || rtime < g.first)) g.first = rtime;
+      if (rtime && (!g.last || rtime > g.last)) g.last = rtime;
+    }
+    const list = [...groups.values()].sort((a, b) =>
+      (b.risk - a.risk) || ((b.best.finding_ids || []).length - (a.best.finding_ids || []).length) ||
+      String(b.last || '').localeCompare(String(a.last || '')) || String(a.path).localeCompare(String(b.path), 'ru'));
+    const shown = list.slice(0, wb.cardLimit || 400);
+    $('wbCards').innerHTML = shown.map(g => {
+      const r = g.best;
+      const a = r.attrs || {};
+      const runCount = a.run_count ?? a.RunCount ?? a.runCount ?? a['Run count'];
+      const lastRun = a.last_run ?? a.LastRun ?? a.lastRun ?? a['Last run'] ?? r.timestamp;
+      const publisher = a.publisher ?? a.Publisher ?? a.Company ?? a.company ?? a.vendor;
+      const version = a.version ?? a.Version ?? a.FileVersion ?? a.file_version;
+      const hash = a.sha256 ?? a.sha1 ?? a.md5 ?? a.hash ?? a.hash_value ?? a.Hashes;
+      const artifacts = [...new Set(g.rows.map(x => x.artifact).filter(Boolean))];
+      const flagged = (r.finding_ids || []).length;
+      const sev = SEV[r.severity] || SEV.info;
+      return `<button type="button" class="wb-card ${wb.selected === r.id ? 'selected' : ''}" data-record="${r.id}" title="${esc(g.path)}">
+        <div class="wb-card-top"><span class="wb-card-name">${esc(basename(g.path) || g.path)}</span>
+          <span class="wb-card-risk" style="color:${flagged ? sev.color : 'var(--faint)'}">${flagged ? '● ' : ''}${esc(r.risk || 0)}</span></div>
+        <div class="wb-card-path">${esc(short(g.path, 180))}</div>
+        <div class="wb-card-facts">
+          ${runCount !== undefined && runCount !== null && runCount !== '' ? `<span><b>Запуски</b>${esc(formatValue(runCount))}</span>` : ''}
+          ${lastRun ? `<span><b>Последний запуск</b>${esc(fmtTime(lastRun))}</span>` : ''}
+          ${publisher ? `<span><b>Издатель</b>${esc(short(String(publisher), 48))}</span>` : ''}
+          ${version ? `<span><b>Версия</b>${esc(short(String(version), 34))}</span>` : ''}
+          ${hash ? `<span class="wb-card-hash"><b>Хеш</b>${esc(short(String(hash), 46))}</span>` : ''}
+          <span><b>Наблюдений</b>${fmtNum(g.rows.length)}</span>
+          <span><b>Период</b>${esc(fmtTime(g.first, false))}${g.last && g.last !== g.first ? ' → ' + esc(fmtTime(g.last, false)) : ''}</span>
+        </div>
+        <div class="wb-card-foot"><span>${esc(artifacts.join(' · ') || r.artifact || '—')}</span><span>${r.host ? esc(r.host) : ''}</span></div>
+      </button>`;
+    }).join('') || `<div class="wb-empty">Программ не найдено.</div>`;
+    $('wbCount').textContent = `${fmtNum(list.length)} уникальных программ · ${fmtNum(rows.length)} записей${list.length > shown.length ? ` · показано ${fmtNum(shown.length)}` : ''}`;
+    $('wbMore').hidden = true;
+    $('wbClearFilters').hidden = !wbHasFilters();
+    const times = rows.map(r => r.timestamp).filter(Boolean).sort();
     $('wbStats').innerHTML = `
+      <span class="wb-stat"><b>${fmtNum(list.length)}</b> программ</span>
       <span class="wb-stat"><b>${fmtNum(rows.length)}</b> записей</span>
-      <span class="wb-stat"><b>${fmtNum(new Set(rows.map(r => r.event_id).filter(Boolean)).size)}</b> EventID</span>
-      <span class="wb-stat"><b>${fmtNum(new Set(rows.map(r => r.user).filter(Boolean)).size)}</b> пользователей</span>
+      <span class="wb-stat"><b>${fmtNum(rows.filter(r => (r.finding_ids || []).length).length)}</b> инцидентных</span>
+      <span class="wb-stat"><b>${fmtNum(new Set(rows.map(r => r.host).filter(Boolean)).size)}</b> хостов</span>
       ${times.length ? `<span class="wb-stat">${esc(fmtTime(times[0]))} → ${esc(fmtTime(times[times.length - 1]))}</span>` : ''}`;
     renderWorkbenchDetail();
   }
 
   function renderWorkbench() {
+    const wb = state.workbench;
+    applyWbModeUI();
+    if (wb.mode === 'mft') {
+      renderMftExplorer();
+      return;
+    }
     renderWorkbenchHead();
-    renderWorkbenchBody();
+    renderWorkbenchActiveFilters();
+    if (wb.mode === 'groups') renderWorkbenchGroups();
+    else if (wb.mode === 'cards') renderWorkbenchCards();
+    else renderWorkbenchBody();
   }
 
   function openWorkbench(opts = {}) {
@@ -636,30 +948,449 @@
         (artifact === 'UAC / Linux' && r.artifact.startsWith('UAC ')));
     }
     const columns = buildWorkbenchColumns(rows);
+    const mftRelevant = state.mftEntries.length > 0 && (
+      !artifact && !source ? true : artifact.startsWith('MFT') || /mft/i.test(source) ||
+      rows.some(r => r.artifact.startsWith('MFT'))
+    );
+    const cardsAvailable = rows.some(r => isInventoryArtifact(r.artifact));
+    const modes = { table: true, mft: mftRelevant, groups: true, cards: cardsAvailable };
+    let mode = opts.mode && modes[opts.mode] ? opts.mode : 'table';
+    const initialGroupBy = defaultGroupBy(rows);
     state.workbench = {
       rows, source, artifact, columns,
       query: '', sort: 'time_desc', flagged: false, limit: 1200,
-      filters: {},
-      widths: Object.fromEntries(columns.map(c => [c.key, wbDefaultWidth(c)])),
-      selected: '',
+      filters: {}, widths: Object.fromEntries(columns.map(c => [c.key, wbDefaultWidth(c)])),
+      selected: '', mode, modes, groupBy: initialGroupBy, groupInitKey: '', collapsedGroups: new Set(),
+      groupLimit: 60, cardLimit: 400, currentGroups: [],
     };
     $('wbSearch').value = '';
     $('wbSort').value = 'time_desc';
     $('wbFlagged').checked = false;
+    $('mftInUse').checked = state.mftExplorer.inUseOnly;
+    $('mftDirs').checked = state.mftExplorer.dirsOnly;
+    $('mftHideSystem').checked = state.mftExplorer.hideSystem;
+    $('mftSort').value = state.mftExplorer.sort;
     $('wbTitle').textContent = source ? basename(source) : artifact || 'Все записи';
     $('wbMeta').textContent = [
       artifact || (source ? 'нормализованные записи источника' : 'все артефакты'),
-      source || '', `${rows.length} записей`,
+      source || '', `${fmtNum(rows.length)} записей`,
+      mode === 'mft' ? `MFT Explorer: ${fmtNum(state.mftEntries.length)} строк каталога` : '',
       fallback ? 'связано через EZ-парсер' : '',
     ].filter(Boolean).join(' · ');
     $('wbRaw').disabled = !source;
     $('workbenchModal').hidden = false;
+    if (mode === 'mft') resetMftExplorerView();
     renderWorkbench();
     updateNavButtons();
     requestAnimationFrame(() => {
-      const wrap = document.querySelector('.wb-table-wrap');
+      const wrap = $('wbTableWrap');
       if (wrap) wrap.scrollLeft = 0;
     });
+  }
+
+  // =====================================================================
+  // MFT Explorer (MFTECmd-style folder tree + file list + raw entry detail)
+  // =====================================================================
+  function mftValue(row, key) {
+    return row[MFT_COL[key]];
+  }
+
+  function parseMftNodeKey(value) {
+    return /^-?\d+$/.test(String(value)) ? Number(value) : String(value);
+  }
+
+  function mftIsDir(row) {
+    return !!row && Number(row[MFT_COL.isDir]) === 1;
+  }
+
+  function mftIsLive(row) {
+    return !!row && Number(row[MFT_COL.inUse]) === 1;
+  }
+
+  function mftSourceEntry(sourceIdx) {
+    return state.mftSources?.[Number(sourceIdx)] || { host: '', path: '', label: 'MFT' };
+  }
+
+  function mftSourceLabel(sourceIdx) {
+    const src = mftSourceEntry(sourceIdx);
+    const host = src.host || 'MFT';
+    const name = src.path && /mft/i.test(src.path) ? '$MFT' : (src.label || '$MFT');
+    return `${host} · ${name}`;
+  }
+
+  function ensureMftIndex() {
+    if (state.mftIndex) return state.mftIndex;
+    const rows = state.mftEntries || [];
+    const bySource = new Map();
+    const stats = { total: rows.length, inUse: 0, deleted: 0, dirs: 0, files: 0, ads: 0, siFn: 0, sources: state.mftSources?.length || 0 };
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!Array.isArray(row)) continue;
+      const src = Number(mftValue(row, 'source') ?? 0);
+      const entry = Number(mftValue(row, 'entry') || 0);
+      const parent = Number(mftValue(row, 'parent') || 0);
+      if (!bySource.has(src)) bySource.set(src, { byEntry: new Map(), byParent: new Map(), all: [] });
+      const source = bySource.get(src);
+      source.all.push(i);
+      // Prefer the real MFT record when ADS rows share an entry number.
+      if (!source.byEntry.has(entry) || !Number(mftValue(row, 'isAds'))) source.byEntry.set(entry, i);
+      if (!source.byParent.has(parent)) source.byParent.set(parent, []);
+      source.byParent.get(parent).push(i);
+      const live = mftIsLive(row);
+      if (live) stats.inUse++; else stats.deleted++;
+      if (mftIsDir(row)) stats.dirs++; else stats.files++;
+      if (Number(mftValue(row, 'isAds')) || Number(mftValue(row, 'hasAds'))) stats.ads++;
+      if (String(mftValue(row, 'flags') || '').includes('SI<FN')) stats.siFn++;
+    }
+    const roots = [];
+    const orphanRows = new Map();
+    for (const [src, source] of bySource) {
+      const srcRoots = [];
+      for (const [entry, idx] of source.byEntry) {
+        if (Number(mftValue(rows[idx], 'parent')) === entry) srcRoots.push(idx);
+      }
+      srcRoots.sort((a, b) => Number(mftValue(rows[a], 'entry')) - Number(mftValue(rows[b], 'entry')));
+      if (!srcRoots.length && source.all.length) {
+        const first = source.all.slice().sort((a, b) => Number(mftValue(rows[a], 'entry')) - Number(mftValue(rows[b], 'entry')))[0];
+        srcRoots.push(first);
+      }
+      roots.push(...srcRoots);
+      const orphans = [];
+      for (const idx of source.all) {
+        const row = rows[idx];
+        const entry = Number(mftValue(row, 'entry') || 0);
+        const parent = Number(mftValue(row, 'parent') || 0);
+        if (parent !== entry && !source.byEntry.has(parent)) orphans.push(idx);
+      }
+      if (orphans.length) {
+        orphanRows.set(`orphan:${src}`, orphans);
+        roots.push(`orphan:${src}`);
+      }
+    }
+    const recordByEntry = new Map();
+    for (const rec of state.records) {
+      if (!String(rec.artifact || '').startsWith('MFT')) continue;
+      const entry = rec.attrs?.['MFT entry'] ?? rec.attrs?.EntryNumber ?? rec.attrs?.entry;
+      if (entry !== undefined && entry !== null && String(entry) !== '') recordByEntry.set(String(entry).trim(), rec);
+    }
+    state.mftIndex = { rows, bySource, roots, orphanRows, stats, recordByEntry, pathCache: new Map() };
+    state.mftStats = stats;
+    return state.mftIndex;
+  }
+
+  function mftChildren(node) {
+    const idx = ensureMftIndex();
+    if (typeof node === 'string') return idx.orphanRows.get(node) || [];
+    const row = idx.rows[node];
+    if (!row) return [];
+    const src = idx.bySource.get(Number(mftValue(row, 'source') ?? 0));
+    if (!src) return [];
+    // Children are indexed by the directory's own EntryNumber. Using
+    // ParentEntryNumber here returned the directory's siblings, so selecting
+    // a folder appeared to change the path but never drilled deeper.
+    return src.byParent.get(Number(mftValue(row, 'entry') || 0)) || [];
+  }
+
+  function mftHasChildren(node) {
+    return mftChildren(node).some(child => child !== node);
+  }
+
+  function mftIsSystemPath(row) {
+    const low = (String(mftValue(row, 'parentPath') || '') + '\\' + String(mftValue(row, 'name') || '')).toLowerCase();
+    return low.includes('\\windows\\') || low.includes('\\program files\\') || low.includes('\\program files (x86)\\') ||
+      low.includes('\\programdata\\microsoft\\') || low.includes('\\$extend\\') || low.includes('\\system volume information\\') ||
+      low.startsWith('windows\\') || low.startsWith('program files\\');
+  }
+
+  function mftMatchesFilters(row) {
+    const ex = state.mftExplorer;
+    if (!row) return false;
+    if (ex.inUseOnly && !mftIsLive(row)) return false;
+    if (ex.dirsOnly && !mftIsDir(row)) return false;
+    if (ex.hideSystem && mftIsSystemPath(row)) return false;
+    const q = state.workbench.query.trim().toLowerCase();
+    if (!q) return true;
+    const hay = [
+      mftValue(row, 'name'), mftValue(row, 'parentPath'), mftValue(row, 'ext'),
+      mftValue(row, 'entry'), mftValue(row, 'seq'), mftValue(row, 'flags'), mftValue(row, 'zone'),
+    ].join(' ').toLowerCase();
+    return q.split(/\s+/).every(token => hay.includes(token));
+  }
+
+  function mftMatchedRows() {
+    const idx = ensureMftIndex();
+    const out = [];
+    for (let i = 0; i < idx.rows.length; i++) if (mftMatchesFilters(idx.rows[i])) out.push(i);
+    return out;
+  }
+
+  function mftSortIndices(indices, sort) {
+    const rows = state.mftIndex.rows;
+    return [...indices].sort((a, b) => {
+      const ra = rows[a], rb = rows[b];
+      const da = mftIsDir(ra) ? 0 : 1, db = mftIsDir(rb) ? 0 : 1;
+      if (da !== db) return da - db;
+      if (sort === 'size') return Number(mftValue(rb, 'size') || 0) - Number(mftValue(ra, 'size') || 0) ||
+        String(mftValue(ra, 'name')).localeCompare(String(mftValue(rb, 'name')), 'ru');
+      if (sort === 'modified') return String(mftValue(rb, 'modifiedSi') || '').localeCompare(String(mftValue(ra, 'modifiedSi') || '')) ||
+        String(mftValue(ra, 'name')).localeCompare(String(mftValue(rb, 'name')), 'ru');
+      if (sort === 'entry') return Number(mftValue(ra, 'entry') || 0) - Number(mftValue(rb, 'entry') || 0);
+      return String(mftValue(ra, 'name')).localeCompare(String(mftValue(rb, 'name')), 'ru', { numeric: true });
+    });
+  }
+
+  function mftFullPath(node, seen = new Set()) {
+    const idx = ensureMftIndex();
+    if (typeof node === 'string') return 'Записи без родителя';
+    if (idx.pathCache.has(node)) return idx.pathCache.get(node);
+    if (seen.has(node)) return String(mftValue(idx.rows[node], 'parentPath') || '');
+    const row = idx.rows[node];
+    if (!row) return '';
+    const entry = Number(mftValue(row, 'entry') || 0);
+    const parentEntry = Number(mftValue(row, 'parent') || 0);
+    const name = String(mftValue(row, 'name') || '');
+    let result;
+    if (parentEntry === entry) {
+      result = 'C:\\';
+    } else {
+      const src = idx.bySource.get(Number(mftValue(row, 'source') ?? 0));
+      const parentIndex = src?.byEntry.get(parentEntry);
+      let base = '';
+      if (parentIndex !== undefined && parentIndex !== node) {
+        const nextSeen = new Set(seen);
+        nextSeen.add(node);
+        base = mftFullPath(parentIndex, nextSeen);
+      }
+      if (!base) {
+        base = String(mftValue(row, 'parentPath') || '').replace(/^\.\\/, '\\');
+        base = base ? base.replace(/^\\?/, 'C:\\').replace(/^C:\\\\+/, 'C:\\') : 'C:\\';
+      }
+      result = base.replace(/[\\/]+$/, '') + '\\' + name;
+      // Guard corrupted parent chains with a bounded fallback.
+      if (result.length > 2000) {
+        base = String(mftValue(row, 'parentPath') || '').replace(/^\.\\/, '\\');
+        result = (base ? base.replace(/^\\?/, 'C:\\') : 'C:\\').replace(/[\\/]+$/, '') + '\\' + name;
+      }
+    }
+    idx.pathCache.set(node, result);
+    return result;
+  }
+
+  function resetMftExplorerView() {
+    const idx = ensureMftIndex();
+    const ex = state.mftExplorer;
+    ex.expanded = new Set();
+    ex.initialized = true;
+    ex.treeLimit = 800;
+    ex.listLimit = 400;
+    ex.searchLimit = 400;
+    idx.pathCache = new Map();
+    for (const root of idx.roots) ex.expanded.add(root);
+    const first = idx.roots.find(root => typeof root === 'number') ?? idx.roots[0] ?? -1;
+    ex.selected = first;
+    ex.currentDir = (typeof first === 'number' && mftIsDir(idx.rows[first])) ? first : -1;
+  }
+
+  function renderMftExplorer() {
+    const idx = ensureMftIndex();
+    const ex = state.mftExplorer;
+    const rows = idx.rows;
+    if (!ex.initialized) resetMftExplorerView();
+    if (!rows.length) {
+      $('mftTree').innerHTML = `<div class="mft-empty"><b>В кейсе нет каталога MFT</b><span>Перезапустите scan в версии 1.5+: парсер MFTECmd сохранит все строки, включая каталоги и удалённые записи.</span></div>`;
+      $('mftList').innerHTML = '';
+      $('mftTreeCount').textContent = '0';
+      $('mftListCount').textContent = '0';
+      $('mftPath').textContent = '—';
+      $('wbCount').textContent = '0 записей MFT';
+      $('wbMore').hidden = true;
+      $('wbStats').innerHTML = '<span class="wb-stat">Каталог MFT отсутствует</span>';
+      renderMftDetail();
+      return;
+    }
+    const q = state.workbench.query.trim();
+    const exMatches = q ? mftMatchedRows() : [];
+    // Tree: filtered flat list while searching, lazy hierarchy otherwise.
+    let treeItems = [];
+    let treeTotal = 0;
+    let treeTruncated = false;
+    if (q) {
+      const sorted = mftSortIndices(exMatches, ex.sort);
+      treeTotal = sorted.length;
+      treeItems = sorted.slice(0, ex.treeLimit).map(i => ({ node: i, depth: 0, hasChildren: mftHasChildren(i), expanded: false, flat: true }));
+      treeTruncated = sorted.length > ex.treeLimit;
+    } else {
+      let stopped = false;
+      const ancestors = new Set();
+      const walk = (node, depth) => {
+        if (stopped || depth > 96) return;
+        if (treeItems.length >= ex.treeLimit) { stopped = true; treeTruncated = true; return; }
+        if (typeof node === 'number') {
+          const row = rows[node];
+          if (!mftMatchesFilters(row)) return; // filters never hide a parent directory, because they only test its own row
+          const has = mftHasChildren(node);
+          const expanded = ex.expanded.has(node);
+          treeItems.push({ node, depth, hasChildren: has, expanded });
+          if (!has || !expanded || ancestors.has(node)) return;
+          ancestors.add(node);
+          for (const child of mftChildren(node)) {
+            if (child !== node) walk(child, depth + 1);
+            if (stopped) break;
+          }
+          ancestors.delete(node);
+        } else {
+          const expanded = ex.expanded.has(node);
+          const kids = mftChildren(node);
+          treeItems.push({ node, depth, hasChildren: kids.length > 0, expanded, synthetic: true });
+          if (expanded) {
+            ancestors.add(node);
+            for (const child of kids) {
+              walk(child, depth + 1);
+              if (stopped) break;
+            }
+            ancestors.delete(node);
+          }
+        }
+      };
+      for (const root of idx.roots) { walk(root, 0); if (stopped) break; }
+      treeTotal = treeItems.length + (stopped ? 1 : 0);
+    }
+    const treeHtml = treeItems.map(item => {
+      const synthetic = item.synthetic;
+      const row = synthetic ? null : rows[item.node];
+      const live = synthetic ? true : mftIsLive(row);
+      const dir = synthetic ? true : mftIsDir(row);
+      const ads = !synthetic && Number(mftValue(row, 'isAds'));
+      const flags = synthetic ? '' : String(mftValue(row, 'flags') || '');
+      const isRoot = !synthetic && Number(mftValue(row, 'parent')) === Number(mftValue(row, 'entry'));
+      const name = synthetic ? (item.node.startsWith('orphan:') ? `Без родителя · ${mftSourceLabel(item.node.split(':')[1])}` : String(item.node))
+        : (isRoot ? mftSourceLabel(mftValue(row, 'source')) : String(mftValue(row, 'name') || '—'));
+      const badges = [];
+      if (!live) badges.push('<em class="mft-b mft-b-del">удалён</em>');
+      if (ads) badges.push('<em class="mft-b mft-b-ads">ADS</em>');
+      if (flags.includes('SI<FN')) badges.push('<em class="mft-b mft-b-flag">SI&lt;FN</em>');
+      const selected = !synthetic && ex.selected === item.node;
+      return `<button type="button" class="mft-node ${selected ? 'selected' : ''} ${live ? '' : 'is-deleted'}" data-mft-select="${esc(String(item.node))}" style="padding-left:${8 + item.depth * 13}px" title="${esc(synthetic ? name : mftFullPath(item.node))}">
+        <span class="mft-caret" data-mft-toggle="${esc(String(item.node))}">${item.hasChildren ? (item.expanded ? '▾' : '▸') : '·'}</span>
+        <span class="mft-kind-icon">${dir ? '▸' : '·'}</span>
+        <span class="mft-node-name">${esc(name)}</span>
+        ${badges.join('')}
+      </button>`;
+    }).join('') || `<div class="mft-empty">Ничего не найдено.</div>`;
+    $('mftTree').innerHTML = treeHtml;
+    $('mftTreeCount').textContent = q ? `${fmtNum(treeTotal)} совпадений${treeTruncated ? ' · показаны первые' : ''}` : `${fmtNum(treeItems.length)}${treeTruncated ? '+' : ''} узлов${treeTruncated ? ' · раскройте нужный каталог или используйте поиск' : ''}`;
+
+    // Centre list: children of the selected folder, or search results.
+    let listTitle = '';
+    let listTotal = 0;
+    let listIndices = [];
+    if (q) {
+      const sorted = mftSortIndices(exMatches, ex.sort);
+      listTotal = sorted.length;
+      listIndices = sorted.slice(0, ex.listLimit);
+      listTitle = 'РЕЗУЛЬТАТЫ ПОИСКА ПО КАТАЛОГУ';
+    } else {
+      let dir = ex.currentDir;
+      if (dir === -1) {
+        // No folder selected yet: show the roots of each source.
+        listIndices = idx.roots.filter(root => typeof root === 'number' && mftMatchesFilters(rows[root]));
+        listTotal = listIndices.length;
+        listTitle = 'КОРНИ ТОМОВ';
+      } else {
+        if (typeof dir === 'number' && dir >= 0 && (!rows[dir] || !mftIsDir(rows[dir]))) dir = ex.currentDir = -1;
+        const children = mftChildren(dir).filter(child => child !== dir && mftMatchesFilters(rows[child]));
+        const sorted = mftSortIndices(children, ex.sort);
+        listTotal = sorted.length;
+        listIndices = sorted.slice(0, ex.listLimit);
+        listTitle = `СОДЕРЖИМОЕ: ${short(mftFullPath(dir), 70)}`;
+      }
+    }
+    const listHtml = listIndices.length ? `<table class="mft-table"><thead><tr>
+      <th class="mft-th-name">ИМЯ</th><th>РАЗМЕР</th><th>СОСТОЯНИЕ</th><th>СОЗДАН (SI)</th><th>ИЗМЕНЁН (SI)</th><th>ENTRY</th>
+      </tr></thead><tbody>${listIndices.map(i => {
+        const r = rows[i];
+        const live = mftIsLive(r);
+        const dir = mftIsDir(r);
+        const flags = String(mftValue(r, 'flags') || '');
+        const status = [dir ? 'каталог' : 'файл', !live ? 'удалён' : '', Number(mftValue(r, 'isAds')) ? 'ADS' : '', flags.includes('SI<FN') ? 'SI<FN' : ''].filter(Boolean).join(' · ');
+        return `<tr data-mft-row="${i}" class="${ex.selected === i ? 'selected' : ''} ${live ? '' : 'is-deleted'}">
+          <td class="mft-td-name" title="${esc(mftFullPath(i))}">${esc(String(mftValue(r, 'name') || '—'))}</td>
+          <td>${dir ? '—' : esc(fmtBytes(mftValue(r, 'size')))}</td>
+          <td><span class="mft-state ${live ? 'live' : 'dead'}">${esc(status || '—')}</span></td>
+          <td>${esc(fmtTime(mftValue(r, 'createdSi')))}</td>
+          <td>${esc(fmtTime(mftValue(r, 'modifiedSi')))}</td>
+          <td>${esc(mftValue(r, 'entry'))}</td>
+        </tr>`;
+      }).join('')}</tbody></table>` : `<div class="mft-empty"><b>Записей не найдено</b><span>Измените поиск или снимите фильтры MFT.</span></div>`;
+    $('mftList').innerHTML = listHtml;
+    $('mftListTitle').textContent = listTitle;
+    $('mftListCount').textContent = `${fmtNum(listTotal)}${listTotal > listIndices.length ? ` · показано ${fmtNum(listIndices.length)}` : ''}`;
+    $('mftPath').textContent = q ? `Поиск: «${state.workbench.query}»` : (ex.currentDir === -1 ? 'Выберите каталог в дереве слева' : mftFullPath(ex.currentDir));
+    $('mftMore').hidden = listTotal <= listIndices.length;
+    const s = idx.stats;
+    $('wbStats').innerHTML = `
+      <span class="wb-stat"><b>${fmtNum(s.total)}</b> строк MFT</span>
+      <span class="wb-stat"><b>${fmtNum(s.inUse)}</b> в использовании</span>
+      <span class="wb-stat"><b>${fmtNum(s.deleted)}</b> удалённых</span>
+      <span class="wb-stat"><b>${fmtNum(s.dirs)}</b> каталогов</span>
+      <span class="wb-stat"><b>${fmtNum(s.ads)}</b> ADS</span>
+      <span class="wb-stat"><b>${fmtNum(s.siFn)}</b> SI&lt;FN</span>`;
+    $('wbCount').textContent = `${fmtNum(s.total)} записей MFT · ${fmtNum(listTotal)} в текущем списке`;
+    renderMftDetail();
+  }
+
+  function renderMftDetail() {
+    const idx = ensureMftIndex();
+    const ex = state.mftExplorer;
+    const host = $('wbDetail');
+    if (typeof ex.selected !== 'number' || ex.selected < 0 || !idx.rows[ex.selected]) {
+      host.innerHTML = `<div class="wb-detail-empty"><b>Выберите запись MFT</b><span>Слева — дерево каталогов, в центре — файлы выбранной папки или результаты поиска. Здесь появятся все временные метки $SI/$FN, флаги и полный путь.</span></div>`;
+      return;
+    }
+    const row = idx.rows[ex.selected];
+    const live = mftIsLive(row);
+    const dir = mftIsDir(row);
+    const path = mftFullPath(ex.selected);
+    const flags = String(mftValue(row, 'flags') || '').split('|').filter(Boolean);
+    const zone = String(mftValue(row, 'zone') || '');
+    const record = idx.recordByEntry.get(String(mftValue(row, 'entry') ?? '').trim());
+    const field = (label, value) => value !== null && value !== undefined && value !== ''
+      ? `<div class="wb-detail-field"><span>${esc(label)}</span><b>${esc(value)}</b></div>` : '';
+    const times = (title, a, b, c, d) => `<div class="wb-detail-section"><div class="wb-detail-section-title">${title}</div>
+      ${field('Создан', fmtTime(a) === '—' ? '' : fmtTime(a))}
+      ${field('Изменён', fmtTime(b) === '—' ? '' : fmtTime(b))}
+      ${field('Запись изменена', fmtTime(c) === '—' ? '' : fmtTime(c))}
+      ${field('Открыт', fmtTime(d) === '—' ? '' : fmtTime(d))}
+    </div>`;
+    host.innerHTML = `<div class="wb-detail-head">
+      <div><div class="wb-detail-kicker">MFT EXPLORER // ENTRY ${esc(mftValue(row, 'entry'))}</div><h3>${esc(String(mftValue(row, 'name') || '—'))}</h3></div>
+      <button class="wb-detail-close" data-wb-detail-close="1" title="Закрыть панель">×</button>
+    </div>
+    <div class="wb-detail-meta">${live ? '<span class="mft-state live">используется</span>' : '<span class="mft-state dead">удалён / не используется</span>'}${dir ? ' · каталог' : ' · файл'}${Number(mftValue(row, 'isAds')) ? ' · ADS-поток' : ''}${flags.length ? ' · ' + esc(flags.join(' · ')) : ''}</div>
+    <div class="wb-detail-actions">
+      <button class="detail-action" data-mft-copy-path="1">Копировать путь</button>
+      ${record ? `<button class="detail-action" data-mft-open-record="${esc(record.id)}">Открыть запись</button>` : ''}
+    </div>
+    <div class="wb-detail-section"><div class="wb-detail-section-title">ПУТЬ</div><div class="wb-detail-pre">${esc(path)}</div></div>
+    <div class="wb-detail-section"><div class="wb-detail-section-title">АТРИБУТЫ ЗАПИСИ</div>
+      ${field('MFT entry', mftValue(row, 'entry'))}
+      ${field('Sequence', mftValue(row, 'seq'))}
+      ${field('Родительский entry', mftValue(row, 'parent'))}
+      ${field('Тип', dir ? 'каталог' : 'файл')}
+      ${field('Размер', dir ? '' : fmtBytes(mftValue(row, 'size')))}
+      ${field('Расширение', mftValue(row, 'ext'))}
+      ${field('Используется', live ? 'да' : 'нет')}
+      ${field('Есть ADS', Number(mftValue(row, 'hasAds')) ? 'да' : '')}
+      ${field('ADS-поток', Number(mftValue(row, 'isAds')) ? 'да' : '')}
+      ${field('Флаги', flags.join(' · '))}
+      ${field('Zone.Identifier', zone)}
+      ${field('Источник', mftSourceLabel(mftValue(row, 'source')))}
+    </div>
+    ${times('$STANDARD_INFORMATION', mftValue(row, 'createdSi'), mftValue(row, 'modifiedSi'), mftValue(row, 'changedSi'), mftValue(row, 'accessedSi'))}
+    ${times('$FILE_NAME', mftValue(row, 'createdFn'), mftValue(row, 'modifiedFn'), mftValue(row, 'changedFn'), mftValue(row, 'accessedFn'))}
+    <div class="wb-detail-section"><div class="wb-detail-section-title">ИНТЕРПРЕТАЦИЯ</div>
+      <div class="wb-detail-note">${flags.includes('SI<FN') ? 'Метки $SI отличаются от $FN. Это бывает при копировании/распаковке, но также используется для timestomping — проверьте контекст.' : 'Явного расхождения $SI/$FN по флагу MFTECmd нет.'}${!live ? ' Запись не используется: файл мог быть удалён или переиспользован; проверьте sequence и $UsnJrnl.' : ''}</div>
+    </div>`;
   }
 
   function renderSources() {
@@ -675,6 +1406,7 @@
       return `<div class="artifact-card" data-artifact-type="${esc(a.name)}">
         <div class="artifact-card-top"><span class="artifact-name">${esc(a.name)}</span>
           <span class="artifact-badge">${fmtNum(recs)} зап.</span>
+          ${a.name === 'MFT' && state.mftEntries.length ? `<button class="source-table-btn" data-mft-explorer="1" title="Открыть MFT Explorer: дерево каталогов и записи">MFT</button>` : ''}
           <button class="source-table-btn" data-workbench-artifact="${esc(a.name)}" title="Открыть нормализованную таблицу">таблица</button>
         </div>
         <div class="artifact-stats"><span>${fmtNum(a.rows)} строк</span><span>${fmtNum(a.events)} событий</span>${files ? `<span>${fmtNum(files)} файл.</span>` : ''}</div>
@@ -689,6 +1421,7 @@
       `<div class="source-file-row" data-source="${esc(s.path)}">
         <div><b title="${esc(s.path)}">${esc(basename(s.path))}</b>
         <span>${esc(s.artifact)} · ${fmtBytes(s.size)}${s.host ? ' · ' + esc(s.host) : ''}${s.path.startsWith('parsed/') ? ' · EZ CSV' : s.raw ? ' · raw' : ''}</span></div>
+        ${s.artifact === 'MFT' && state.mftEntries.length ? `<button class="source-open-btn" data-mft-explorer="1" title="Открыть MFT Explorer">MFT</button>` : ''}
         <button class="source-open-btn" data-workbench-source="${esc(s.path)}" data-workbench-artifact="${esc(s.artifact)}" title="Открыть нормализованную таблицу">таблица</button>
         <button class="source-open-btn" data-open-source="${esc(s.path)}" title="Открыть файл">файл</button>
       </div>`
@@ -712,6 +1445,7 @@
   // IOC / unique-artifact summary
   // =====================================================================
   const IOC_SECTIONS = [
+    ['overview', 'DFIR-обзор'],
     ['ips', 'IP-адреса'], ['domains', 'Домены'], ['urls', 'URL'],
     ['hashes', 'Хеши'], ['users', 'Учётные записи'], ['hosts', 'Хосты'],
     ['services', 'Службы'], ['containers', 'Контейнеры'], ['ports', 'Порты'],
@@ -867,7 +1601,26 @@
   }
 
   function buildIOCIndex() {
-    const data = Object.fromEntries(IOC_SECTIONS.map(([key]) => [key, []]));
+    // Prefer the server-side index generated by triagehound/iocs.py. It has
+    // context-aware extraction, IP scope classification and provenance.
+    const server = state.data?.iocs;
+    if (server && typeof server === 'object' && Array.isArray(server.ips)) {
+      const data = {};
+      for (const [key] of IOC_SECTIONS) {
+        if (key === 'overview') continue;
+        data[key] = Array.isArray(server[key]) ? server[key] : [];
+      }
+      state.iocData = data;
+      if (state.iocSection !== 'overview' && !(data[state.iocSection] || []).length) state.iocSection = 'overview';
+      return;
+    }
+    buildIOCIndexFallback();
+  }
+
+  function buildIOCIndexFallback() {
+    // Compatibility path for cases generated before 1.5. New scans use the
+    // stricter server index above.
+    const data = Object.fromEntries(IOC_SECTIONS.filter(([key]) => key !== 'overview').map(([key]) => [key, []]));
     for (const n of state.nodes) {
       if (n.kind === 'Network') {
         const value = String(n.props?.value || n.label || '');
@@ -1025,10 +1778,10 @@
   }
 
   function iocSectionDef(section) {
-    const common = { ips: [['value', 'ИНДИКАТОР'], ['scope', 'ТИП'], ['risk', 'РИСК'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['last', 'ПОСЛЕДНЕЕ'], ['links', 'СВЯЗИ']],
-      domains: [['value', 'ДОМЕН'], ['risk', 'РИСК'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['last', 'ПОСЛЕДНЕЕ'], ['links', 'СВЯЗИ']],
-      urls: [['value', 'URL'], ['risk', 'РИСК'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['last', 'ПОСЛЕДНЕЕ'], ['links', 'СВЯЗИ']],
-      hashes: [['value', 'ХЕШ'], ['algorithm', 'АЛГОРИТМ'], ['path', 'ПУТЬ'], ['records', 'ЗАП.'], ['links', 'ФАЙЛЫ/АРТЕФАКТЫ']],
+    const common = { ips: [['value', 'ИНДИКАТОР'], ['scope', 'ТИП'], ['confidence', 'ИСТОЧНИК'], ['risk', 'РИСК'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['last', 'ПОСЛЕДНЕЕ'], ['links', 'СВЯЗИ']],
+      domains: [['value', 'ДОМЕН'], ['confidence', 'ИСТОЧНИК'], ['risk', 'РИСК'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['last', 'ПОСЛЕДНЕЕ'], ['links', 'СВЯЗИ']],
+      urls: [['value', 'URL'], ['confidence', 'ИСТОЧНИК'], ['risk', 'РИСК'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['last', 'ПОСЛЕДНЕЕ'], ['links', 'СВЯЗИ']],
+      hashes: [['value', 'ХЕШ'], ['algorithm', 'АЛГОРИТМ'], ['confidence', 'ИСТОЧНИК'], ['path', 'ПУТЬ / КОНТЕКСТ'], ['records', 'ЗАП.'], ['links', 'ФАЙЛЫ/АРТЕФАКТЫ']],
       users: [['value', 'УЧЁТНАЯ ЗАПИСЬ'], ['uid', 'UID/SID'], ['system', 'СИСТЕМНАЯ'], ['records', 'ЗАП.'], ['host', 'ХОСТ'], ['links', 'СВЯЗИ']],
       hosts: [['value', 'ХОСТ'], ['records', 'ЗАП.'], ['links', 'СВЯЗИ'], ['last', 'ПОСЛЕДНЕЕ']],
       services: [['value', 'СЛУЖБА'], ['active', 'СОСТОЯНИЕ'], ['host', 'ХОСТ'], ['records', 'ЗАП.'], ['links', 'СВЯЗИ']],
@@ -1042,18 +1795,27 @@
   }
 
   function iocValue(entry, field) {
-    if (field === 'scope') return entry.category === 'ips'
-      ? (entry.versionLike ? 'version-like'
+    if (field === 'scope') {
+      if (entry.scope) {
+        return { public: 'публичный', private: 'частный', loopback: 'loopback', 'link-local': 'link-local',
+          'carrier-grade-nat': 'CGNAT', documentation: 'документационный', multicast: 'multicast',
+          reserved: 'служебный' }[entry.scope] || entry.scope;
+      }
+      if (entry.category !== 'ips') return '';
+      return entry.versionLike ? 'version-like'
         : /^\d+\.\d+\.\d+\.\d+$/.test(entry.value) && entry.value.split('.').every(n => Number(n) === 0)
-          ? 'wildcard' : isPrivateIp(entry.value) ? 'private' : 'public') : '';
-    if (field === 'algorithm') return entry.node?.props?.algorithm || '';
+          ? 'wildcard' : isPrivateIp(entry.value) ? 'private' : 'public';
+    }
+    if (field === 'confidence') return entry.confidence === 'high' ? 'структура' : entry.confidence === 'medium' ? 'из текста' : '';
+    if (field === 'algorithm') return entry.algorithm || entry.node?.props?.algorithm || '';
     if (field === 'uid') return entry.node?.props?.uid || entry.node?.props?.sid || '';
     if (field === 'system') return entry.node?.props?.system ? 'да' : 'нет';
     if (field === 'active') return entry.node?.props?.active || entityState(entry.node);
     if (field === 'image') return entry.node?.props?.image || '';
     if (field === 'status') return entry.node?.props?.status || '';
-    if (field === 'path') return entry.node?.props?.path || '';
+    if (field === 'path') return entry.path || entry.node?.props?.path || entry.context || '';
     if (field === 'links') return entry.links?.join(', ') || '—';
+    if (field === 'host') return entry.host || (entry.hosts || []).slice(0, 3).join(', ') || '';
     return entry[field] ?? '';
   }
 
@@ -1064,11 +1826,141 @@
   function renderIOCSections() {
     const data = state.iocData || {};
     $('iocSections').innerHTML = IOC_SECTIONS.map(([key, label]) => {
-      const count = (data[key] || []).length;
+      const count = key === 'overview'
+        ? state.findings.filter(f => ['critical', 'high'].includes(f.severity)).length
+        : (data[key] || []).length;
       return `<button class="ioc-section-btn ${state.iocSection === key ? 'active' : ''}" data-ioc-section="${key}">
         <span>${label}</span><em>${fmtNum(count)}</em></button>`;
     }).join('');
     $('iocTotal').textContent = fmtNum(Object.values(data).reduce((n, list) => n + list.length, 0));
+  }
+
+  function iocPriorityDomains() {
+    return [
+      {
+        key: 'execution', title: 'Выполнение и доставка', color: '#d7a65c',
+        note: 'PowerShell/LOLBin, Office и веб-серверы, автозапуск, подозрительные службы и задачи.',
+        re: /powershell|office_spawn|webserver_spawn|service_spawn|known_offensive|exec_from_user|masquerad|suspicious_service|suspicious_task|suspicious_autorun|wmi_persist|vulnerable_winrar|lnk_|download_|mshta|regsvr32|rundll32|psexec|mft_startup|mft_double|mft_zone|mft_suspicious|usn_suspicious|msiexec|forfiles|firewall_rule/,
+      },
+      {
+        key: 'access', title: 'Доступ и учётные данные', color: '#d5625b',
+        note: 'Дампы LSASS/SAM/NTDS, явные creds, внешние входы, перебор, изменения учётных записей и групп.',
+        re: /credential|lsass|explicit_cred|external_logon|failed_logon|account_|group_|privileged_group|process_injection|rdp_logon|sudo|uac_ssh|uac_auth/,
+      },
+      {
+        key: 'defense', title: 'Защита и anti-forensics', color: '#b08a5e',
+        note: 'Ослабление Defender, очистка журналов, удаление USN, удалённые подозрительные файлы.',
+        re: /defender|logclear|event_log|anti_forensics|mft_deleted|timestomp|uac_anti|rootkit|hidd/,
+      },
+      {
+        key: 'network', title: 'Сеть и внешние контакты', color: '#7fb0a4',
+        note: 'Web shell, HTTP/SQL-аномалии, контейнеры, публичные IP и домены из индекса IOC.',
+        re: /external_logon|network|http_|sql_|webserver|reverse|uac_http|uac_network|uac_docker|port/,
+      },
+    ];
+  }
+
+  function iocOverviewCoverage() {
+    const arts = state.artifacts || [];
+    const hasAny = re => arts.some(a => re.test(a.name));
+    const linux = arts.some(a => /uac|linux/i.test(a.name));
+    if (linux && !hasAny(/^Event Log/i)) {
+      const uac = arts.filter(a => /^UAC/i.test(a.name) || /linux/i.test(a.name));
+      return {
+        linux: true,
+        items: uac.map(a => ({
+          label: a.name, present: true,
+          detail: `${fmtNum(a.events || a.rows || 0)} событий${a.files ? ' · ' + fmtNum(a.files) + ' файл.' : ''}`,
+          warning: '',
+        })),
+      };
+    }
+    const defs = [
+      ['Журналы событий (EVTX)', /^Event Log/i, 'Нет EVTX: входы, службы, задачи и Defender не подтверждены журналами.'],
+      ['MFT ($MFT)', /^MFT/i, 'Нет MFT: недоступны дерево каталогов, удалённые файлы и проверка полного пути.'],
+      ['USN Journal ($J)', /^USN Journal/i, 'Нет $J: не видно переименований, удалений и потоков между снимками MFT.'],
+      ['Prefetch (PECmd)', /^Prefetch/i, 'Нет Prefetch: исполнение подтверждается только EVTX/Amcache/ShimCache.'],
+      ['Amcache', /^Amcache/i, 'Нет Amcache: отсутствуют издатель, версия, хеши и следы присутствия PE-файлов.'],
+      ['ShimCache / AppCompatCache', /^ShimCache/i, 'Нет ShimCache: меньше подтверждений присутствия и запуска программ.'],
+      ['SRUM (SrumECmd)', /^SRUM/i, 'Нет SRUM: сетевая активность и ресурсы приложений не подтверждены.'],
+      ['Реестр (RECmd)', /^Registry/i, 'Нет реестра: Run/RunOnce, UserAssist, BAM, USBSTOR и Defender-исключения не проверены.'],
+      ['LNK / JumpList / ShellBags', /^(LNK|JumpList|ShellBags)/i, 'Нет LNK/JumpList/ShellBags: хуже видна история открытия файлов пользователем.'],
+      ['Браузерная история', /^Browser/i, 'Нет истории браузера: загрузки и посещённые домены могут быть неполными.'],
+    ];
+    return {
+      linux: false,
+      items: defs.map(([label, re, warning]) => {
+        const matched = arts.filter(a => re.test(a.name));
+        if (label.startsWith('MFT') && !state.mftEntries.length) {
+          return {
+            label, present: false, detail: '',
+            warning: 'MFT-каталог не сохранён (кейс старой версии или MFT не разобран). Пересканируйте кейс для MFT Explorer.',
+          };
+        }
+        const events = matched.reduce((n, a) => n + Number(a.events || a.rows || 0), 0);
+        return {
+          label, present: matched.length > 0,
+          detail: matched.length ? `${fmtNum(events)} событий / строк · ${matched.map(a => a.name).join(', ')}` : '',
+          warning,
+        };
+      }),
+    };
+  }
+
+  function renderIocOverview() {
+    const data = state.iocData;
+    const priority = state.findings.filter(f => ['critical', 'high'].includes(f.severity));
+    const mft = state.mftEntries.length ? ensureMftIndex().stats : null;
+    const coverage = iocOverviewCoverage();
+    const presentCount = coverage.items.filter(c => c.present).length;
+    const linked = state.records.filter(r => (r.node_ids || []).length).length;
+    const coveragePct = state.records.length ? Math.round(linked * 100 / state.records.length) : 0;
+    const publicIps = data.ips.filter(e => e.scope === 'public' || (!e.scope && !e.versionLike && !isPrivateIp(e.value) && !/^0\.0\.0\.0$/.test(e.value))).length;
+    const domainCards = iocPriorityDomains().map(def => {
+      const matched = state.findings.filter(f => def.re.test(String(f.rule_id || '')));
+      return `<div class="dfir-domain" style="--domain-color:${def.color}">
+        <div class="dfir-domain-head"><span><i></i>${esc(def.title)}</span><b>${fmtNum(matched.length)}</b></div>
+        <div class="dfir-domain-note">${esc(def.note)}</div>
+        ${matched.length ? `<ul>${matched.slice(0, 4).map(f => `<li><span>${esc(short(f.title, 74))}</span><em style="color:${(SEV[f.severity] || SEV.info).color}">${(SEV[f.severity] || SEV.info).ru}</em></li>`).join('')}</ul>` : '<div class="dfir-muted">Явных находок этой группы нет — проверьте сырые записи и покрытие коллекции.</div>'}
+      </div>`;
+    }).join('');
+    const coverageHtml = coverage.items.map(c => `<div class="dfir-coverage-row ${c.present ? 'ok' : 'gap'}">
+      <span class="dfir-cov-mark">${c.present ? '✓' : '!'}</span>
+      <div><b>${esc(c.label)}</b><small>${esc(c.present ? c.detail : c.warning)}</small></div>
+    </div>`).join('') || '<div class="dfir-muted">Артефакты не обнаружены.</div>';
+    const gaps = coverage.items.filter(c => !c.present).length;
+    $('iocBody').innerHTML = `<div class="dfir-overview">
+      <div class="dfir-hero">
+        <div><div class="dfir-hero-kicker">DFIR TRIAGE OVERVIEW</div>
+          <h3>Сначала проверьте приоритеты, затем — полноту коллекции</h3>
+          <p>Обзор собирает находки по направлениям расследования, качество IOC и пробелы сбора. Он не заменяет проверку доказательств: категории могут пересекаться, а эвристики показывают приоритет, а не приговор.</p>
+        </div>
+        <div class="dfir-actions">
+          <button class="detail-action" data-ioc-jump="findings">Открыть находки</button>
+          ${mft ? '<button class="detail-action" data-ioc-jump="mft">MFT Explorer</button>' : ''}
+          <button class="detail-action" data-ioc-jump="artifacts">Все артефакты</button>
+        </div>
+      </div>
+      <div class="dfir-kpis">
+        <div class="dfir-kpi critical"><b>${fmtNum(priority.filter(f => f.severity === 'critical').length)}</b><span>критичных находок</span><small>${fmtNum(priority.length)} critical + high</small></div>
+        <div class="dfir-kpi"><b>${fmtNum(publicIps)}</b><span>публичных IP</span><small>${fmtNum(data.ips.length)} уникальных адресов</small></div>
+        <div class="dfir-kpi"><b>${fmtNum(data.hashes.length)}</b><span>уникальных хешей</span><small>${fmtNum(data.domains.length)} доменов · ${fmtNum(data.urls.length)} URL</small></div>
+        <div class="dfir-kpi"><b>${presentCount} / ${coverage.items.length}</b><span>семейств артефактов</span><small>${gaps ? fmtNum(gaps) + ' пробелов в коллекции' : 'ключевые источники присутствуют'}</small></div>
+        <div class="dfir-kpi"><b>${mft ? fmtNum(mft.deleted) : '—'}</b><span>удалённых записей MFT</span><small>${mft ? fmtNum(mft.inUse) + ' в использовании · ' + fmtNum(mft.ads) + ' ADS' : 'MFT-каталог отсутствует'}</small></div>
+      </div>
+      <div class="ioc-section-title dfir-title"><h3>Приоритетные направления</h3><span>находки по группам правил</span></div>
+      <div class="dfir-domain-grid">${domainCards}</div>
+      <div class="dfir-two-col">
+        <section class="dfir-card"><div class="dfir-card-head"><h3>Покрытие коллекции</h3><span>${presentCount} из ${coverage.items.length}</span></div>${coverageHtml}</section>
+        <section class="dfir-card"><div class="dfir-card-head"><h3>Гигиена доказательств</h3><span>перед выводами</span></div>
+          <div class="dfir-check"><b>${coveragePct}%</b><span>нормализованных записей связано с объектами графа (${fmtNum(linked)} из ${fmtNum(state.records.length)})</span></div>
+          <div class="dfir-check"><b>${fmtNum(data.artifacts.length)}</b><span>семейств артефактов в инвентаре; ${fmtNum(state.sources.length)} файлов источников</span></div>
+          <div class="dfir-check"><b>${mft ? fmtNum(mft.siFn) : '—'}</b><span>записей MFT с флагом SI&lt;FN — проверяйте в контексте копирования и распаковки</span></div>
+          <div class="dfir-check"><b>${fmtNum((state.data.warnings || []).length)}</b><span>предупреждений сканера; смотрите вкладку «Артефакты» → источники</span></div>
+          <div class="dfir-note"><b>Как читать IOC.</b> «структура» — адрес/URL/хеш из выделенного поля или сетевого узла; «из текста» — извлечено из командной строки или evidence по сетевому контексту. Версии файлов и имена в путях не считаются IP/доменами.</div>
+        </section>
+      </div>
+    </div>`;
   }
 
   function renderIOC() {
@@ -1076,8 +1968,8 @@
     renderIOCSections();
     const data = state.iocData;
     const totalIps = data.ips.length;
-    const publicIps = data.ips.filter(e => !e.versionLike && !isPrivateIp(e.value) &&
-      !/^0\.0\.0\.0$/.test(e.value)).length;
+    const publicIps = data.ips.filter(e => e.scope === 'public' ||
+      (!e.scope && !e.versionLike && !isPrivateIp(e.value) && !/^0\.0\.0\.0$/.test(e.value))).length;
     const totalHashes = data.hashes.length;
     const totalArtifacts = data.artifacts.length;
     $('iocStats').innerHTML = `
@@ -1086,13 +1978,26 @@
       <div class="av-stat"><b>${fmtNum(totalHashes)}</b><span>хешей</span></div>
       <div class="av-stat"><b>${fmtNum(totalArtifacts)}</b><span>артефактов</span></div>`;
     $('iocSubtitle').textContent = `${fmtNum(state.records.length)} записей · ${fmtNum(state.sources.length)} файлов · ${fmtNum(state.nodes.length)} объектов. Уникальные значения без дублей.`;
+    $('iocPublicBtn').hidden = state.iocSection !== 'ips';
+    $('iocPublicBtn').classList.toggle('active', state.iocPublicOnly);
+    $('iocPublicBtn').textContent = state.iocPublicOnly ? 'Публичные IP: вкл' : 'Только публичные IP';
+    if (state.iocSection === 'overview') {
+      renderIocOverview();
+      if (state.treeTextView) $('treeTextView').hidden = true;
+      return;
+    }
     const def = iocSectionDef(state.iocSection);
     const q = state.iocQuery.trim().toLowerCase();
     let rows = data[state.iocSection] || [];
-    if (q) rows = rows.filter(e => `${e.value} ${e.label} ${e.host} ${e.links?.join(' ') || ''}`.toLowerCase().includes(q));
+    if (state.iocSection === 'ips' && state.iocPublicOnly) {
+      rows = rows.filter(e => e.scope ? e.scope === 'public'
+        : (!e.versionLike && !isPrivateIp(e.value) && !/^0\.0\.0\.0$/.test(e.value)));
+    }
+    if (q) rows = rows.filter(e => `${e.value} ${e.label} ${e.host || ''} ${e.hosts?.join(' ') || ''} ${e.links?.join(' ') || ''} ${e.context || ''}`.toLowerCase().includes(q));
+    const ncol = def.columns.length;
     $('iocBody').innerHTML = `<div class="ioc-section-title"><h3>${esc(def.label)}</h3><span>${fmtNum(rows.length)} уникальных</span></div>
       <table class="ioc-table"><thead><tr>${def.columns.map(([k, label], i) =>
-        `<th style="width:${i === 0 ? '34%' : i === 1 ? '12%' : '10%'}">${esc(label)}</th>`).join('')}</tr></thead>
+        `<th style="width:${i === 0 ? (ncol >= 7 ? '27%' : '38%') : i === 1 ? '12%' : `${Math.max(8, Math.floor((100 - (ncol >= 7 ? 39 : 50)) / (ncol - 2)))}%`}">${esc(label)}</th>`).join('')}</tr></thead>
       <tbody>${rows.slice(0, 1000).map(e => `<tr data-ioc-key="${esc(e.key || e.node?.id || e.value)}" data-ioc-node="${e.node?.id || ''}" data-ioc-artifact="${!e.node && e.category === 'artifacts' ? e.value : ''}" class="${state.iocSelected === (e.key || e.node?.id || e.value) ? 'selected' : ''}">
         ${def.columns.map(([field], i) => {
           const value = iocValue(e, field);
@@ -2321,6 +3226,7 @@
       <div class="detail-section"><p>${esc(f.description)}</p></div>
       ${f.recommendation ? `<div class="detail-section"><div class="detail-section-title">РЕКОМЕНДАЦИЯ</div><div class="recommend">${esc(f.recommendation)}</div></div>` : ''}
       ${(f.mitre || []).length ? `<div class="detail-section"><div class="detail-section-title">MITRE ATT&CK</div><div class="mitre-list">${f.mitre.map(m => `<span class="mitre-chip">${esc(m)}</span>`).join('')}</div></div>` : ''}
+      ${(f.methods || []).length ? `<div class="detail-section"><div class="detail-section-title">МЕТОДЫ АНАЛИЗА</div><div class="mitre-list">${f.methods.map(m => `<span class="mitre-chip method-chip">${esc(m)}</span>`).join('')}</div></div>` : ''}
       <div class="detail-section"><div class="detail-section-title">СВЯЗАННЫЕ ОБЪЕКТЫ <span>${nodes.length}</span></div>${nodes.map(nodeChip).join('') || '<div class="detail-sub">—</div>'}</div>
       <div class="detail-section"><div class="detail-actions"><button class="detail-action" data-action="finding-focus" data-id="${f.id}">Показать все объекты</button></div></div>
       <div class="detail-section"><div class="detail-section-title">ДОКАЗАТЕЛЬСТВА <span>${(f.evidence || []).length}</span></div>${(f.evidence || []).map(evidenceHtml).join('') || '<div class="detail-sub">—</div>'}</div>
@@ -2998,8 +3904,10 @@
   // =====================================================================
   function bindUI() {
     document.querySelectorAll('.rail-tab').forEach(btn => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+      btn.addEventListener('click', () => { switchTab(btn.dataset.tab); toggleRail(false); });
     });
+    $('railToggle').addEventListener('click', () => toggleRail());
+    $('railBackdrop').addEventListener('click', () => toggleRail(false));
     document.querySelectorAll('#viewSwitch button').forEach(btn => {
       btn.addEventListener('click', () => switchViewMode(btn.dataset.view));
     });
@@ -3212,6 +4120,11 @@
       renderArtifactExplorer();
     });
     $('artifactList').addEventListener('click', (e) => {
+      if (e.target.closest('[data-mft-explorer]')) {
+        e.stopPropagation();
+        openWorkbench({ artifact: 'MFT', mode: 'mft' });
+        return;
+      }
       const tableBtn = e.target.closest('[data-workbench-artifact]');
       if (tableBtn) {
         e.stopPropagation();
@@ -3246,6 +4159,10 @@
       $('iocSearch').value = '';
       renderIOC();
     });
+    $('iocPublicBtn').addEventListener('click', () => {
+      state.iocPublicOnly = !state.iocPublicOnly;
+      renderIOC();
+    });
     $('iocCopy').addEventListener('click', () => {
       if (!state.iocSelected) { toast('Сначала выберите строку'); return; }
       const all = Object.values(state.iocData || {}).flat();
@@ -3253,6 +4170,14 @@
       if (entry) copyText(String(entry.value || ''));
     });
     $('iocBody').addEventListener('click', (e) => {
+      const jump = e.target.closest('[data-ioc-jump]');
+      if (jump) {
+        const dest = jump.dataset.iocJump;
+        if (dest === 'mft') openWorkbench({ artifact: 'MFT', mode: 'mft' });
+        else if (dest === 'artifacts') switchTab('sources');
+        else switchTab(dest);
+        return;
+      }
       const row = e.target.closest('[data-ioc-key]');
       if (!row) return;
       const key = row.dataset.iocKey;
@@ -3272,6 +4197,11 @@
       }
     });
     $('sourceFiles').addEventListener('click', (e) => {
+      if (e.target.closest('[data-mft-explorer]')) {
+        e.stopPropagation();
+        openWorkbench({ artifact: 'MFT', mode: 'mft' });
+        return;
+      }
       const tableBtn = e.target.closest('[data-workbench-source]');
       if (tableBtn) {
         e.stopPropagation();
@@ -3318,7 +4248,11 @@
     });
     $('wbSearch').addEventListener('input', (e) => {
       state.workbench.query = e.target.value;
-      renderWorkbenchBody();
+      if (state.workbench.mode === 'mft') {
+        state.mftExplorer.treeLimit = 800;
+        state.mftExplorer.listLimit = 400;
+      }
+      renderWorkbench();
     });
     $('wbSort').addEventListener('change', (e) => {
       state.workbench.sort = e.target.value;
@@ -3326,21 +4260,52 @@
     });
     $('wbFlagged').addEventListener('change', (e) => {
       state.workbench.flagged = e.target.checked;
-      renderWorkbenchBody();
+      renderWorkbench();
+    });
+    $('wbViewSwitch').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-wb-mode]');
+      if (!btn || btn.hidden) return;
+      const wb = state.workbench;
+      const mode = btn.dataset.wbMode;
+      if (!wb.modes?.[mode] || wb.mode === mode) return;
+      wb.mode = mode;
+      if (mode === 'mft' && !state.mftExplorer.initialized) resetMftExplorerView();
+      renderWorkbench();
+    });
+    $('wbActiveFilters').addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-wb-filter-remove]');
+      if (!chip) return;
+      const key = chip.dataset.wbFilterRemove;
+      wbRemoveFilterToken(key, Number(chip.dataset.wbFilterToken));
+      renderWorkbench();
     });
     $('wbHead').addEventListener('input', (e) => {
       const input = e.target.closest('[data-wb-filter]');
       if (!input) return;
-      state.workbench.filters[input.dataset.wbFilter] = input.value;
+      const key = input.dataset.wbFilter;
+      const prev = wbFilterState(key);
+      state.workbench.filters[key] = { value: input.value, exclude: prev.exclude };
       renderWorkbenchBody();
+      renderWorkbenchActiveFilters();
     });
     $('wbHead').addEventListener('change', (e) => {
       const input = e.target.closest('select[data-wb-filter]');
       if (!input) return;
-      state.workbench.filters[input.dataset.wbFilter] = input.value;
-      renderWorkbenchBody();
+      const key = input.dataset.wbFilter;
+      const prev = wbFilterState(key);
+      if (input.value) wbAddFilterToken(key, input.value, prev.exclude);
+      renderWorkbench();
     });
     $('wbHead').addEventListener('click', (e) => {
+      const modeBtn = e.target.closest('[data-wb-filter-mode]');
+      if (modeBtn) {
+        e.stopPropagation();
+        const key = modeBtn.dataset.wbFilterMode;
+        const f = wbFilterState(key);
+        state.workbench.filters[key] = { value: f.value, exclude: !f.exclude };
+        renderWorkbench();
+        return;
+      }
       if (e.target.closest('[data-wb-resize]')) return;
       const th = e.target.closest('[data-wb-sort]');
       if (!th) return;
@@ -3386,12 +4351,62 @@
       state.workbench.selected = row.dataset.record;
       renderWorkbenchBody();
     });
-    $('wbDetail').addEventListener('click', (e) => {
-      if (e.target.closest('[data-wb-detail-close]')) {
-        state.workbench.selected = '';
-        renderWorkbenchBody();
+    $('wbGroups').addEventListener('change', (e) => {
+      if (e.target.id !== 'wbGroupBy') return;
+      state.workbench.groupBy = e.target.value;
+      state.workbench.groupInitKey = '';
+      renderWorkbench();
+    });
+    $('wbGroups').addEventListener('click', (e) => {
+      const toggle = e.target.closest('[data-wb-group-toggle]');
+      if (toggle) {
+        const wb = state.workbench;
+        const group = wb.currentGroups?.[Number(toggle.dataset.wbGroupToggle)];
+        if (!group) return;
+        if (wb.collapsedGroups.has(group.value)) wb.collapsedGroups.delete(group.value);
+        else wb.collapsedGroups.add(group.value);
+        renderWorkbench();
         return;
       }
+      const row = e.target.closest('[data-record]');
+      if (!row) return;
+      state.workbench.selected = row.dataset.record;
+      renderWorkbench();
+    });
+    $('wbCards').addEventListener('click', (e) => {
+      const card = e.target.closest('[data-record]');
+      if (!card) return;
+      state.workbench.selected = card.dataset.record;
+      renderWorkbench();
+    });
+    $('wbDetail').addEventListener('click', (e) => {
+      if (e.target.closest('[data-wb-detail-close]')) {
+        if (state.workbench.mode === 'mft') state.mftExplorer.selected = -1;
+        else state.workbench.selected = '';
+        renderWorkbench();
+        return;
+      }
+      const mftCopy = e.target.closest('[data-mft-copy-path]');
+      if (mftCopy) {
+        const sel = state.mftExplorer.selected;
+        if (typeof sel === 'number' && sel >= 0) copyText(mftFullPath(sel));
+        return;
+      }
+      const mftRecord = e.target.closest('[data-mft-open-record]');
+      if (mftRecord) {
+        const wb = state.workbench;
+        const r = state.recordById.get(mftRecord.dataset.mftOpenRecord);
+        if (!r) return;
+        if (!wb.rows.some(x => x.id === r.id)) wb.rows = [r, ...wb.rows];
+        wb.mode = 'table';
+        wb.query = '';
+        wb.filters = {};
+        wb.selected = r.id;
+        $('wbSearch').value = '';
+        renderWorkbench();
+        return;
+      }
+      if (state.workbench.mode === 'mft') return;
       const copy = e.target.closest('[data-wb-detail-copy]');
       if (copy) {
         const r = state.recordById.get(state.workbench.selected);
@@ -3412,8 +4427,13 @@
       }
     });
     $('wbMore').addEventListener('click', () => {
-      state.workbench.limit = (state.workbench.limit || 1200) + 1200;
-      renderWorkbenchBody();
+      if (state.workbench.mode === 'mft') {
+        state.mftExplorer.listLimit = (state.mftExplorer.listLimit || 400) + 400;
+        renderWorkbench();
+      } else {
+        state.workbench.limit = (state.workbench.limit || 1200) + 1200;
+        renderWorkbenchBody();
+      }
     });
     $('wbClearFilters').addEventListener('click', () => {
       state.workbench.filters = {};
@@ -3427,6 +4447,76 @@
     });
     $('wbRaw').addEventListener('click', () => {
       if (state.workbench.source) openSourceFile(state.workbench.source);
+    });
+    $('mftInUse').addEventListener('change', (e) => {
+      state.mftExplorer.inUseOnly = e.target.checked;
+      state.mftExplorer.treeLimit = 800;
+      state.mftExplorer.listLimit = 400;
+      renderWorkbench();
+    });
+    $('mftDirs').addEventListener('change', (e) => {
+      state.mftExplorer.dirsOnly = e.target.checked;
+      state.mftExplorer.treeLimit = 800;
+      state.mftExplorer.listLimit = 400;
+      renderWorkbench();
+    });
+    $('mftHideSystem').addEventListener('change', (e) => {
+      state.mftExplorer.hideSystem = e.target.checked;
+      state.mftExplorer.treeLimit = 800;
+      state.mftExplorer.listLimit = 400;
+      renderWorkbench();
+    });
+    $('mftSort').addEventListener('change', (e) => {
+      state.mftExplorer.sort = e.target.value;
+      renderWorkbench();
+    });
+    $('mftTree').addEventListener('click', (e) => {
+      const ex = state.mftExplorer;
+      const caret = e.target.closest('[data-mft-toggle]');
+      if (caret) {
+        e.stopPropagation();
+        const node = parseMftNodeKey(caret.dataset.mftToggle);
+        if (ex.expanded.has(node)) ex.expanded.delete(node);
+        else ex.expanded.add(node);
+        ex.treeLimit = 800;
+        renderWorkbench();
+        return;
+      }
+      const btn = e.target.closest('[data-mft-select]');
+      if (!btn) return;
+      const node = parseMftNodeKey(btn.dataset.mftSelect);
+      ex.selected = node;
+      if (typeof node === 'number') {
+        if (mftIsDir(state.mftIndex.rows[node])) {
+          ex.currentDir = node;
+          ex.expanded.add(node);
+        }
+      } else {
+        ex.currentDir = node;
+        ex.expanded.add(node);
+      }
+      ex.listLimit = 400;
+      renderWorkbench();
+    });
+    $('mftList').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-mft-row]');
+      if (!row) return;
+      const i = Number(row.dataset.mftRow);
+      const ex = state.mftExplorer;
+      ex.selected = i;
+      if (mftIsDir(state.mftIndex.rows[i])) {
+        // Keep the tree in sync with drilling in the table: expand the path
+        // to the selected folder instead of leaving the tree at the old root.
+        if (ex.currentDir !== -1) ex.expanded.add(ex.currentDir);
+        ex.currentDir = i;
+        ex.expanded.add(i);
+        ex.listLimit = 400;
+      }
+      renderWorkbench();
+    });
+    $('mftMore').addEventListener('click', () => {
+      state.mftExplorer.listLimit = (state.mftExplorer.listLimit || 400) + 400;
+      renderWorkbench();
     });
     $('workbenchModal').addEventListener('click', (e) => {
       if (e.target === $('workbenchModal')) $('workbenchModal').hidden = true;
@@ -3452,6 +4542,7 @@
         $('fileModal').hidden = true;
         $('workbenchModal').hidden = true;
         $('exportMenu').hidden = true;
+        toggleRail(false);
         if ($('drawer').classList.contains('open')) closeDrawer();
       } else if (e.key.toLowerCase() === 'f' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) {
         fitGraph();
@@ -3577,6 +4668,18 @@
     } else {
       draw();
     }
+    toggleRail(false);
+  }
+
+  function toggleRail(force) {
+    const rail = $('leftRail');
+    const backdrop = $('railBackdrop');
+    const btn = $('railToggle');
+    if (!rail) return;
+    const open = force === undefined ? !rail.classList.contains('open') : !!force;
+    rail.classList.toggle('open', open);
+    if (backdrop) backdrop.hidden = !open;
+    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   function toast(msg) {
@@ -3601,10 +4704,11 @@
       download(new Blob([JSON.stringify(state.data, null, 2)], { type: 'application/json' }), `${safeName()}_graph.json`);
       toast('Граф JSON скачан');
     } else if (kind === 'findings') {
-      const rows = [['severity','rule_id','title','description','count','first_seen','last_seen','nodes','mitre']];
+      const rows = [['severity','rule_id','title','description','count','first_seen','last_seen','nodes','mitre','methods']];
       for (const f of state.findings) {
         rows.push([f.severity, f.rule_id, f.title, f.description, f.count, f.first_seen, f.last_seen,
-          (f.node_ids || []).map(id => state.nodeById.get(id)?.label || id).join('; '), (f.mitre || []).join('; ')]);
+          (f.node_ids || []).map(id => state.nodeById.get(id)?.label || id).join('; '), (f.mitre || []).join('; '),
+          (f.methods || []).join('; ')]);
       }
       const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\r\n');
       download(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${safeName()}_findings.csv`);
@@ -3664,7 +4768,7 @@
   // Small read-only automation surface for analysts who want to script a
   // case in DevTools or in a report. It never sends data anywhere.
   window.TriageHound = {
-    version: '1.4.0',
+    version: '1.6.0',
     state,
     selectNode,
     focusNode,

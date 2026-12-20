@@ -12,6 +12,7 @@
   <div id="app">
     <header id="topbar">
       <div class="brand">
+        <button id="railToggle" class="icon-btn rail-toggle" title="Разделы" aria-label="Открыть разделы" aria-controls="leftRail" aria-expanded="false">☰</button>
         <div class="logo" aria-hidden="true">
           <svg viewBox="0 0 64 64" width="34" height="34">
             <path d="M17 20.5L32 11l15 9.5v23L32 53l-15-9.5z" fill="none" stroke="currentColor" stroke-width="3.2"/>
@@ -68,6 +69,7 @@
     </header>
 
     <div id="appBody">
+      <div id="railBackdrop" class="rail-backdrop" hidden></div>
       <aside id="leftRail">
         <nav class="rail-tabs" role="tablist">
           <button class="rail-tab active" data-tab="graph" role="tab">
@@ -143,7 +145,7 @@
             <div id="iocSections" class="ioc-sections"></div>
             <div class="hint-card">
               <b>Сводка по триажу</b>
-              <p>Уникальные IP, домены, хеши, учётные записи, хосты, службы и порты. Клик по строке открывает карточку объекта и его записи.</p>
+              <p><b>DFIR-обзор</b> показывает приоритетные направления и пробелы коллекции. Ниже — уникальные IP, домены, URL, хеши, учётные записи, хосты, службы и порты. Клик по строке открывает объект или его записи.</p>
             </div>
           </section>
 
@@ -227,6 +229,7 @@
               <input id="iocSearch" type="search" placeholder="Поиск по IP, хешу, домену, учётной записи, службе…" autocomplete="off">
             </div>
             <button id="iocCopy" class="av-clear">Копировать значение</button>
+            <button id="iocPublicBtn" class="av-clear" title="Скрыть частные, служебные и документационные диапазоны">Только публичные IP</button>
             <button id="iocClear" class="av-clear">Сбросить фильтр</button>
           </div>
           <div id="iocBody" class="ioc-body"></div>
@@ -296,12 +299,18 @@
 
   <div id="workbenchModal" class="modal workbench-modal" hidden>
     <div class="workbench-card">
-      <div class="wb-head">
-        <div>
-          <div class="modal-kicker">ARTIFACT WORKBENCH // NORMALIZED TABLE</div>
-          <h2 id="wbTitle">Таблица артефакта</h2>
-          <div id="wbMeta" class="wb-meta">—</div>
-        </div>
+          <div class="wb-head">
+            <div>
+              <div class="modal-kicker">ARTIFACT WORKBENCH // NORMALIZED TABLE</div>
+              <h2 id="wbTitle">Таблица артефакта</h2>
+              <div id="wbMeta" class="wb-meta">—</div>
+              <div id="wbViewSwitch" class="wb-view-switch" role="tablist" aria-label="Формат просмотра">
+                <button type="button" data-wb-mode="table" class="active">ТАБЛИЦА</button>
+                <button type="button" data-wb-mode="mft" hidden>MFT EXPLORER</button>
+                <button type="button" data-wb-mode="groups">ГРУППЫ</button>
+                <button type="button" data-wb-mode="cards" hidden>КАРТОЧКИ</button>
+              </div>
+            </div>
         <div class="head-actions">
           <button class="nav-back" data-nav-back hidden>← Назад</button>
           <button class="modal-close" data-close-modal="workbenchModal">×</button>
@@ -309,23 +318,48 @@
       </div>
       <div class="wb-toolbar">
         <div class="av-search"><svg viewBox="0 0 24 24" width="17" height="17"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><input id="wbSearch" type="search" placeholder="Поиск по всем полям, EventID, пути, команде…" autocomplete="off"></div>
-        <select id="wbSort" class="av-select" title="Сортировка">
+        <select id="wbSort" class="av-select wb-table-only" title="Сортировка">
           <option value="time_desc">Сначала новые</option>
           <option value="time_asc">Сначала старые</option>
           <option value="risk_desc">По риску</option>
           <option value="event_id">По EventID</option>
         </select>
-        <label class="switch wb-switch"><input type="checkbox" id="wbFlagged"><span class="switch-ui"></span><span>Только инцидентные</span></label>
+        <label class="switch wb-switch wb-table-only"><input type="checkbox" id="wbFlagged"><span class="switch-ui"></span><span>Только инцидентные</span></label>
         <button id="wbClearFilters" class="av-clear" hidden>Сбросить фильтры</button>
-        <button id="wbExport" class="av-clear">CSV</button>
+        <button id="wbExport" class="av-clear wb-table-only">CSV</button>
         <button id="wbRaw" class="av-clear">Исходный файл</button>
       </div>
       <div id="wbStats" class="wb-stats"></div>
+      <div id="wbActiveFilters" class="wb-active-filters"></div>
       <div class="wb-main">
-        <div class="wb-table-wrap"><table id="wbTable" class="wb-table"><colgroup id="wbCols"></colgroup><thead id="wbHead"></thead><tbody id="wbBody"></tbody></table></div>
+        <div id="wbTableWrap" class="wb-table-wrap"><table id="wbTable" class="wb-table"><colgroup id="wbCols"></colgroup><thead id="wbHead"></thead><tbody id="wbBody"></tbody></table></div>
+        <section id="wbMft" class="wb-mft-view" hidden>
+          <div class="mft-pane mft-tree-pane">
+            <div class="mft-pane-head"><b>ДЕРЕВО КАТАЛОГОВ</b><span id="mftTreeCount">—</span></div>
+            <div id="mftTree" class="mft-tree"></div>
+          </div>
+          <div class="mft-pane mft-list-pane">
+            <div class="mft-controls">
+              <label class="switch mft-switch"><input type="checkbox" id="mftInUse"><span class="switch-ui"></span><span>Только используемые</span></label>
+              <label class="switch mft-switch"><input type="checkbox" id="mftDirs"><span class="switch-ui"></span><span>Только каталоги</span></label>
+              <label class="switch mft-switch"><input type="checkbox" id="mftHideSystem"><span class="switch-ui"></span><span>Скрыть системные</span></label>
+              <select id="mftSort" class="av-select" title="Сортировка MFT">
+                <option value="name">Имя</option>
+                <option value="size">Размер</option>
+                <option value="modified">Изменён</option>
+                <option value="entry">MFT entry</option>
+              </select>
+            </div>
+            <div class="mft-pane-head"><b id="mftListTitle">СОДЕРЖИМОЕ КАТАЛОГА</b><span id="mftListCount">—</span></div>
+            <div id="mftList" class="mft-list"></div>
+            <div class="mft-pane-foot"><span id="mftPath">—</span><button id="mftMore" class="av-clear" hidden>Показать ещё</button></div>
+          </div>
+        </section>
+        <div id="wbGroups" class="wb-alt-view" hidden></div>
+        <div id="wbCards" class="wb-alt-view wb-cards-view" hidden></div>
         <aside id="wbDetail" class="wb-detail"><div class="wb-detail-empty"><b>Выберите строку</b><span>Здесь появятся полные значения, атрибуты и связи записи.</span></div></aside>
       </div>
-      <div class="wb-footer"><span id="wbCount">—</span><span class="tt-hint">клик по строке → полная карточка записи</span><button id="wbMore" class="av-clear" hidden>Показать ещё</button></div>
+      <div class="wb-footer"><span id="wbCount">—</span><span id="wbHint" class="tt-hint">клик по строке → полная карточка записи</span><button id="wbMore" class="av-clear" hidden>Показать ещё</button></div>
     </div>
   </div>
 
@@ -360,20 +394,20 @@
   <div id="helpModal" class="modal" hidden>
     <div class="modal-card">
       <button class="modal-close" data-close-modal="helpModal">×</button>
-      <div class="modal-kicker">TRIAGEHOUND // 1.3</div>
+      <div class="modal-kicker">TRIAGEHOUND // 1.6</div>
       <h2>Консоль расследования: Windows KAPE и Linux UAC</h2>
       <p>Программа объединяет артефакты KAPE/UAC и Eric Zimmerman Tools в одну модель: компьютеры, учётные записи, процессы, контейнеры, службы, задачи, USB, сетевые объекты и доказательства.</p>
       <div class="help-grid">
         <div><b>1. Соберите триаж</b><span>KAPE с Windows-артефактами, UAC-коллекция Linux или готовые CSV EvtxECmd, PECmd, AmcacheParser, AppCompatCacheParser, SrumECmd, MFTECmd, RECmd.</span></div>
         <div><b>2. Запустите скан</b><span><code>python -m triagehound scan &lt;папка&gt; --serve</code></span></div>
         <div><b>3. Выберите представление</b><span>Граф для связей (кластеры/силы), дерево для радиальной иерархии, текст — полный pstree-список всех объектов. Масштаб текста — A− / A+.</span></div>
-        <div><b>4. Откройте артефакт</b><span>«Артефакты» → запись → «Нормализованная таблица» (Artifact Workbench) или «Открыть файл» (Source Inspector). Для raw EVTX/MFT/LNK таблица автоматически берёт CSV от EZ Tools.</span></div>
+        <div><b>4. Откройте артефакт</b><span>«Артефакты» → запись → таблица, «MFT Explorer» или «MFT» для полного дерева дисков. Для таблицы фильтр столбца «=» включает значение, «≠» исключает. Сводка содержит DFIR-обзор, IOC и покрытие коллекции.</span></div>
       </div>
       <div class="help-shortcuts">
         <span><kbd>Ctrl K</kbd> поиск</span>
         <span><kbd>F</kbd> вписать</span>
         <span><kbd>Esc</kbd> закрыть</span>
-        <span><kbd>1–4</kbd> вкладки</span>
+        <span><kbd>1–5</kbd> вкладки</span>
       </div>
     </div>
   </div>

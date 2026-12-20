@@ -186,6 +186,7 @@ class UACParser:
         self._network()
         self._docker()
         self._auth()
+        self._config_heuristics()
         self._security_files()
         self._hashes()
         self._packages()
@@ -985,6 +986,123 @@ class UACParser:
                     mitre=["T1110.001"], recommendation="Заблокировать источник и проверить успешные входы.",
                     dedupe=f"sshbrute|{ip}|{user}",
                 )
+
+    # ------------------------------------------------------------------
+    def _config_heuristics(self) -> None:
+        """Script-level Linux persistence/privilege checks from readable configs."""
+        etc = self.root / "[root]" / "etc"
+        if not etc.exists():
+            return
+
+        def cfg_finding(rule: str, severity: str, title: str, description: str,
+                        path: Path, details: str, mitre: list[str],
+                        recommendation: str, dedupe: str) -> None:
+            self.add_finding(
+                rule, severity, title, description,
+                node_ids=[self.host_id],
+                evidence={"artifact": "UAC config", "source": _rel(path, self.input_root),
+                          "details": truncate(details, 800)},
+                mitre=mitre, recommendation=recommendation, dedupe=dedupe,
+            )
+
+        sudo_files = [etc / "sudoers"]
+        if (etc / "sudoers.d").is_dir():
+            sudo_files.extend(p for p in (etc / "sudoers.d").glob("*") if p.is_file())
+        for path in sudo_files:
+            if not path.is_file():
+                continue
+            for line_no, line in enumerate(_lines(path), 1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "NOPASSWD" not in stripped:
+                    continue
+                cfg_finding(
+                    "linux_sudo_nopasswd", "medium", "sudo без пароля (NOPASSWD)",
+                    f"В sudoers разрешён запуск без пароля: {truncate(stripped, 500)}. "
+                    "Если это не согласованный автоматизированный сценарий, такое правило снижает защиту от повышения привилегий.",
+                    path, f"{path.name}:{line_no}: {stripped}", ["T1548.003", "T1078.003"],
+                    "Проверить владельца правила и ограничить NOPASSWD конкретной безопасной командой.",
+                    f"sudoers|{_rel(path, self.input_root)}|{line_no}",
+                )
+                break
+
+        preload = etc / "ld.so.preload"
+        if preload.is_file():
+            entries = [line.strip() for line in _lines(preload)
+                       if line.strip() and not line.strip().startswith("#")]
+            if entries:
+                cfg_finding(
+                    "linux_ld_preload", "high", "Библиотека в /etc/ld.so.preload",
+                    "В /etc/ld.so.preload указаны библиотеки: " + ", ".join(entries[:10]) +
+                    ". Механизм загружает код во все динамические процессы и часто используется для rootkit/persistence.",
+                    preload, "; ".join(entries[:10]), ["T1574.006", "T1547.001"],
+                    "Проверить хеш и владельца библиотеки, сопоставить с базовой линией и удалить после сбора доказательств.",
+                    f"ldpreload|{_rel(preload, self.input_root)}",
+                )
+
+        profile_files = [etc / "profile", etc / "bash.bashrc", etc / "rc.local",
+                         self.root / "[root]" / "root/.bashrc", self.root / "[root]" / "root/.profile",
+                         self.root / "[root]" / "root/.bash_profile"]
+        if (etc / "profile.d").is_dir():
+            profile_files.extend(p for p in (etc / "profile.d").glob("*.sh") if p.is_file())
+        for home in self.root.glob("[root]/home/*"):
+            if home.is_dir():
+                for name in (".bashrc", ".profile", ".bash_profile", ".zshrc"):
+                    if (home / name).is_file():
+                        profile_files.append(home / name)
+        pipe_shell = re.compile(r"(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da)?sh\b", re.IGNORECASE)
+        for path in profile_files:
+            if not path.is_file():
+                continue
+            for line_no, line in enumerate(_lines(path), 1):
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if SUSPICIOUS_CMD.search(stripped) or pipe_shell.search(stripped):
+                    cfg_finding(
+                        "linux_profile_persistence", "high", "Подозрительная автозагрузка через profile/rc",
+                        f"В {path.name}:{line_no} найдена команда, характерная для persistence или reverse shell: "
+                        f"{truncate(stripped, 500)}",
+                        path, f"{path.name}:{line_no}: {stripped}", ["T1546.004", "T1059.004"],
+                        "Проверить, кто изменял профиль, и сохранить копию файла до очистки.",
+                        f"profilepersist|{_rel(path, self.input_root)}|{line_no}",
+                    )
+
+        pam_dir = etc / "pam.d"
+        if pam_dir.is_dir():
+            for path in sorted(pam_dir.glob("*")):
+                if not path.is_file():
+                    continue
+                text = _read(path, 1_000_000)
+                for line_no, line in enumerate(text.splitlines(), 1):
+                    if line.strip().startswith("#") or "pam_exec.so" not in line:
+                        continue
+                    cfg_finding(
+                        "linux_pam_exec", "high", "PAM pam_exec в конфигурации аутентификации",
+                        f"В {path.name} подключён pam_exec.so: {truncate(line.strip(), 500)}. "
+                        "PAM-хук может выполнять произвольную команду при входе и использоваться для backdoor/persistence.",
+                        path, f"{path.name}:{line_no}: {line.strip()}", ["T1556.003"],
+                        "Проверить, кто добавил правило pam_exec, и удалить его после сбора доказательств.",
+                        f"pamexec|{_rel(path, self.input_root)}|{line_no}",
+                    )
+
+        at_dirs = [self.root / "[root]" / "var/spool/cron/atjobs",
+                   self.root / "[root]" / "var/spool/at", self.root / "[root]" / "var/spool/atjobs"]
+        for base in at_dirs:
+            if not base.is_dir():
+                continue
+            for path in base.iterdir():
+                if not path.is_file():
+                    continue
+                lines = [ln.strip() for ln in _lines(path) if ln.strip() and not ln.strip().startswith("#")]
+                if lines:
+                    cfg_finding(
+                        "linux_at_job", "medium", "Задание at в очереди выполнения",
+                        f"В очереди at обнаружено задание {path.name}: {truncate(' | '.join(lines[-3:]), 500)}. "
+                        "Отложенные задания могут быть легитимными, но также используются для запуска payload.",
+                        path, " | ".join(lines[-3:]), ["T1053.002"],
+                        "Проверить владельца задания, время запуска и команду; при отсутствии заявки удалить.",
+                        f"atjob|{_rel(path, self.input_root)}",
+                    )
 
     # ------------------------------------------------------------------
     def _security_files(self) -> None:
