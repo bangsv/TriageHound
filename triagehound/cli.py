@@ -66,6 +66,14 @@ def _print_summary(result, report: Path | None) -> None:
         print(f"  Supertimeline: {pl.get('timeline_events', 0)} событий ({pl.get('mode', '—')})")
     if ext.get("correlation"):
         print(f"  Корреляция: {ext['correlation'].get('findings', 0)} подтверждённых объектов")
+    hybrid = result.graph_data.get("hybrid") or {}
+    if hybrid.get("enabled"):
+        hc = hybrid.get("counts") or {}
+        llm = hybrid.get("llm") or {}
+        print(f"  ML:         {hc.get('raw_commands', 0)} команд / {hc.get('unique_commands', 0)} групп, "
+              f"аномалий {hc.get('anomalies', 0)}, гибридных находок {hc.get('findings_added', 0)}")
+        print(f"  LLM:        {llm.get('status', '—')} · {llm.get('backend', '—')} · "
+              f"{llm.get('model', '—')} · вердиктов {llm.get('success_calls', 0)}")
     print(f"  Кейс:       {result.case_dir}")
     if report:
         print(f"  Отчёт:      {report}")
@@ -118,6 +126,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
         regripper_path=args.regripper or "",
         regripper_timeout=args.regripper_timeout,
         plaso_timeout=args.plaso_timeout,
+        ml=args.ml,
+        ml_anomaly_threshold=args.ml_anomaly_threshold,
+        ml_risk_threshold=args.ml_risk_threshold,
+        ml_finding_threshold=args.ml_finding_threshold,
+        ml_max_findings=args.ml_max_findings,
+        llm=args.llm,
+        llm_model=args.llm_model or "",
+        llm_url=args.llm_url or "",
+        llm_home=args.llm_home or "",
+        llm_max_commands=args.llm_max_commands,
+        llm_timeout=args.llm_timeout,
+        llm_max_tokens=args.llm_max_tokens,
         verbose=args.verbose,
         progress=progress,
     )
@@ -188,6 +208,41 @@ def cmd_tools(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_llm_install(args: argparse.Namespace) -> int:
+    from .llm import install_llm
+    try:
+        result = install_llm(
+            args.model, home=args.home or "", runtime=not args.no_runtime,
+            force=args.force, progress=lambda message: print(f"  {message}", flush=True),
+        )
+    except Exception as exc:
+        print(f"Ошибка установки LLM: {exc}", file=sys.stderr)
+        return 1
+    print("\nЛокальная LLM готова:")
+    print(f"  Модель:    {result['model']} ({human_size(result['model_size_bytes'])})")
+    print(f"  Runtime:   {result['runtime'] or 'не установлен'}")
+    print(f"  Каталог:   {result['home']}")
+    print("  Запуск:    python triagehound.py scan ... --llm auto")
+    return 0
+
+
+def cmd_llm_status(args: argparse.Namespace) -> int:
+    from .llm import LLMSettings, llm_status
+    status = llm_status(LLMSettings(model=args.model or "", url=args.url or "", home=args.home or ""))
+    print(f"Каталог LLM: {status['home']}")
+    print(f"llama.cpp runtime: {status['runtime'] or 'не найден'}")
+    print(f"Модель: {status['model'] or 'не найдена'}"
+          + (f" ({human_size(status['model_size_bytes'])})" if status.get("model_size_bytes") else ""))
+    print(f"Автозапуск ML/LLM: {'доступен' if status['auto_available'] else 'недоступен — выполните llm-install'}")
+    if status.get("ollama"):
+        print("Ollama модели: " + ", ".join(status["ollama"]))
+    else:
+        print("Ollama: не обнаружена на 127.0.0.1:11434")
+    print(f"Рекомендуется: {status['recommended']}")
+    print(f"Минимальная:   {status['smallest']}")
+    return 0 if status["auto_available"] or status.get("ollama") else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="triagehound",
@@ -216,6 +271,25 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--regripper", help="путь к rip.exe; по умолчанию встроенный RegRipper")
     s.add_argument("--regripper-timeout", type=int, default=90)
     s.add_argument("--plaso-timeout", type=int, default=300)
+    s.add_argument("--ml", choices=["auto", "off"], default="auto",
+                   help="ML-анализ команд: обученная модель риска + KNN/статистические аномалии (по умолчанию auto)")
+    s.add_argument("--ml-anomaly-threshold", type=float, default=0.55,
+                   help="порог KNN/профильной аномалии (0..1, по умолчанию 0.55)")
+    s.add_argument("--ml-risk-threshold", type=float, default=0.50,
+                   help="порог ML-риска команды (0..1, по умолчанию 0.50)")
+    s.add_argument("--ml-finding-threshold", type=float, default=0.62,
+                   help="порог гибридного скора для создания ML/LLM-находки")
+    s.add_argument("--ml-max-findings", type=int, default=22,
+                   help="максимум гибридных находок по командам")
+    s.add_argument("--llm", choices=["auto", "off", "local", "openai"], default="auto",
+                   help="локальная LLM: auto ищет llama.cpp/GGUF или Ollama; off отключает LLM-вердикты")
+    s.add_argument("--llm-model", help="путь к GGUF, имя модели Ollama или файл в каталоге models")
+    s.add_argument("--llm-url", help="OpenAI-совместимый URL, например http://127.0.0.1:11434/v1")
+    s.add_argument("--llm-home", help="каталог runtime/моделей LLM (по умолчанию ~/.triagehound/llm)")
+    s.add_argument("--llm-max-commands", type=int, default=5,
+                   help="сколько аномальных команд отправить LLM (0 — только ML)")
+    s.add_argument("--llm-timeout", type=float, default=240, help="общий бюджет времени LLM, секунд")
+    s.add_argument("--llm-max-tokens", type=int, default=550)
     s.add_argument("--no-report", action="store_true", help="не создавать report.html")
     s.add_argument("--serve", action="store_true", help="запустить локальный веб-интерфейс после скана")
     s.add_argument("--port", type=int, default=8765, help="порт веб-интерфейса")
@@ -240,6 +314,20 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("input", nargs="?", default=".", help="каталог триажа для автопоиска")
     t.add_argument("--ez-tools", help="каталог с утилитами")
     t.set_defaults(func=cmd_tools)
+
+    li = sub.add_parser("llm-install", help="скачать локальный llama.cpp runtime и компактную GGUF-модель")
+    li.add_argument("--model", choices=["qwen3-0.6b", "qwen2.5-0.5b", "smollm2-135m"], default="qwen3-0.6b",
+                    help="qwen3-0.6b (~378 МиБ, рекомендуется), qwen2.5-0.5b (~398 МиБ) или smollm2-135m (~105 МиБ)")
+    li.add_argument("--home", help="каталог установки (по умолчанию ~/.triagehound/llm)")
+    li.add_argument("--no-runtime", action="store_true", help="скачать только модель, runtime не трогать")
+    li.add_argument("--force", action="store_true", help="скачать модель заново")
+    li.set_defaults(func=cmd_llm_install)
+
+    ls = sub.add_parser("llm-status", help="показать доступность локального llama.cpp/GGUF/Ollama")
+    ls.add_argument("--home", help="каталог LLM")
+    ls.add_argument("--model", help="путь к GGUF или имя модели")
+    ls.add_argument("--url", help="OpenAI-совместимый URL")
+    ls.set_defaults(func=cmd_llm_status)
     return p
 
 

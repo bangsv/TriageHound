@@ -23,6 +23,7 @@
 - Строит **DFIR-обзор** и проверяет покрытие коллекции: какие ключевые артефакты есть, а каких не хватает для уверенных выводов.
 - Работает локально и умеет собирать **один автономный HTML-отчёт**.
 - Запускает **YARA** (523 файла правил), **Sigma** (2 879 Windows- и 249 Linux-правил, полный поток EVTX), **RegRipper 3.0**, **Autoruns** (при наличии `autorunsc64.exe`) и **Plaso/встроенную super-timeline**; их находки участвуют в общем риске и кросс-движковой корреляции. Внешние проверки отключаются `--external off`.
+- Запускает **гибридный ML/LLM-анализ** по мотивам статьи Solar 4RAYS: статистические профили команд, обученный компактный классификатор риска (~45 КБ), KNN-эвристику по benign-прототипам, выборочные вердикты локальной LLM (Qwen3-0.6B/Qwen2.5-0.5B/SmolLM2-135M) и итоговый LLM-отчёт. Всё работает локально и добавляется поверх правил, внешних движков и эвристик, ничего не вырезая.
 
 ## Внешние проверки: YARA, Sigma, Autoruns, RegRipper, Plaso
 
@@ -47,7 +48,35 @@ python triagehound.py scan "D:\Cases\CASE-01\KAPE" --external off
 
 Статус и метрики внешних проверок сохраняются в `graph.json` (`external`), `case.json` и выводятся в итоговой сводке CLI. В графе и «Артефактах» появляются категории `YARA`, `Sigma`, `RegRipper`, `Autoruns`, `Supertimeline`; их записи открываются в Artifact Workbench. Для каждого артефакта со статистикой строк/событий создаётся нормализованная запись (или явная сводка инвентаря), поэтому счётчики строк, событий и записей не расходятся; Amcache PnP/Container/Driver сохраняют все строки, включая отфильтрованные для графа.
 
+## Гибридный ML/LLM-анализ (v1.7)
+
+Подробное описание, формулы, матрица рисков и ограничения — в [docs/hybrid_ai.md](docs/hybrid_ai.md). Кратко:
+
+- **Обученная ML-модель** (`triagehound/ml.py`, `triagehound/data/command_model.json`, ~45 КБ): логистическая регрессия на 1024 хешированных признаках + 64-мерные KNN-прототипы. Обучение воспроизводится командой `python tools/train_command_model.py` по корпусу `triagehound/data/command_training.jsonl`; метрики test-выборки — accuracy 0.833, F1 0.839, ROC AUC 0.888.
+- **KNN/статистические аномалии**: нормализация команд (IP/URL/пути/УЗ/B64/числа → плейсхолдеры), косинусное расстояние до benign-прототипов, редкость в кейсе, профили parent→child, УЗ, каталогов, часов и хешей. Команда, которую LLM считает benign, остаётся в списке аномалий как повод для ручной проверки.
+- **Локальная LLM** (опционально): `--llm auto` сам находит llama.cpp + GGUF в `~/.triagehound/llm`, либо локальную Ollama, либо явный OpenAI-совместимый `--llm-url`. LLM получает только остаточные аномальные команды (по умолчанию до 5) и затем отдельный запрос на итоговый экспертный отчёт по агрегированной сводке. Если LLM недоступна, ML и эвристики продолжают работать, а отчёт явно помечается как детерминированный fallback.
+- **Гибридный скоринг**: `1 − (1−0.95·rule)·(1−0.65·ml_risk)·(1−0.60·anomaly)·(1−0.85·llm_risk)`; новые находки `hybrid_command_corroboration`, `ml_anomalous_command`, `llm_risky_command`, `ml_behavior_anomaly`, `llm_case_assessment` получают теги `methods`.
+- **Интеграция**: гибридный этап выполняется после `analytics.py`, Sigma/YARA/Autoruns/RegRipper/Plaso и видит их находки; результаты попадают в `graph.json` (`hybrid`), Artifacts (категория `AI / ML`) и новую вкладку **AI-анализ**, а также в блок «Гибридный AI-анализ» DFIR-обзора.
+
+Установка и запуск:
+
+```powershell
+# один раз скачать локальный llama.cpp runtime и компактную модель (~420 МиБ)
+python triagehound.py llm-install --model qwen3-0.6b
+python triagehound.py llm-status
+
+# полный гибридный скан
+python triagehound.py scan <триаж> --out <кейс> --external auto --ml auto --llm auto
+
+# быстро и полностью офлайн: только ML, без LLM
+python triagehound.py scan <триаж> --out <кейс> --llm off
+
+# явный локальный OpenAI-совместимый сервер (llama.cpp/Ollama/vLLM/LM Studio)
+python triagehound.py scan <триаж> --out <кейс> --llm openai --llm-url http://127.0.0.1:8910/v1 --llm-model local
 ```
+
+Параметры: `--ml {auto,off}`, `--ml-anomaly-threshold 0.55`, `--ml-risk-threshold 0.50`, `--ml-finding-threshold 0.62`, `--ml-max-findings 22`, `--llm {auto,off,local,openai}`, `--llm-model`, `--llm-url`, `--llm-home`, `--llm-max-commands 5`, `--llm-timeout 240`, `--llm-max-tokens 550`.
+
 ## Скриншоты
 
 | Граф | Дерево |
@@ -77,6 +106,10 @@ python triagehound.py scan "D:\Cases\CASE-01\KAPE" --external off
 | Внешние проверки |
 |---|
 | ![Внешние проверки](docs/external_overview.png) |
+
+| AI/ML-анализ: LLM-эксперт, ML-риск и аномалии |
+|---|
+| ![AI/ML-анализ](docs/ai_analysis.png) |
 
 | Согласованность артефактов | Сравнение EVTX-движков |
 |---|---|
@@ -127,6 +160,8 @@ python triagehound.py scan <каталог> [--out <кейс>] [--serve]
 python triagehound.py serve <кейс> [--port 8765] [--no-open]
 python triagehound.py report <кейс> [--out report.html]
 python triagehound.py tools [<каталог>] [--ez-tools <bin>]
+python triagehound.py llm-install [--model qwen3-0.6b|qwen2.5-0.5b|smollm2-135m]
+python triagehound.py llm-status
 ```
 
 Полезные опции `scan`:
@@ -314,6 +349,10 @@ triagehound/
 ├── graph.py        # модель графа, риск, pruning, сериализация, каталог MFT
 ├── iocs.py         # серверная индексация IOC и классификация IP
 ├── analytics.py    # расширенные скриптовые эвристики, корреляция, sequence/temporal/statistics
+├── ml.py           # обученная компактная ML-модель, нормализатор команд, KNN-эмбеддинги
+├── llm.py          # локальный llama.cpp/Ollama/OpenAI-совместимый клиент и установщик моделей
+├── hybrid.py       # гибридный пайплайн: профили + ML + LLM + интеграция с findings/графом
+├── data/           # command_model.json (~45 КБ) и обучающий корпус
 ├── external.py     # оркестрация YARA/Sigma/Autoruns/RegRipper/Plaso
 ├── yara.py         # YARA CLI: staging файлов, разбор совпадений, Findings
 ├── sigma.py        # встроенный Sigma-оценщик EVTX
@@ -323,6 +362,8 @@ triagehound/
 ├── parsers/        # EVTX, Prefetch, Amcache, ShimCache, SRUM, MFT/ADS, LNK, USN, RECmd, Browser, UAC/Linux
 ├── web.py          # локальный HTTP-сервер + Source Inspector API
 └── static/         # UI без внешних зависимостей
+tools/
+├── train_command_model.py  # воспроизводимое обучение ML-модели без внешних зависимостей
 ```
 
 Добавление нового артефакта: новый модуль в `parsers/`, классификация в `discovery.py`, ветка в `_parse_file()` и правило в `rules.py`. Парсер создаёт `Observation`, остальную нормализацию и связи делает `Builder`.
@@ -337,11 +378,14 @@ triagehound/
 - Нет встроенной отправки в Neo4j/BloodHound; экспорт JSON/CSV можно адаптировать под свой пайплайн.
 - YARA/Sigma используют встроенные снимки открытых баз; для обновления замените `rules/` или укажите `--yara-rules`. Autoruns не входит в архив (лицензия Sysinternals) и требует прав администратора для offline-режима; без него используется fallback. Plaso устанавливается отдельно (`pip install plaso`), иначе строится встроенная Supertimeline.
 - Source Inspector ищет по первым 200 КБ (догрузка доступна), а для очень больших бинарных файлов показывает hex-фрагмент.
+- Локальная LLM не является источником истины: Qwen3-0.6B/другие компактные модели могут ошибаться в формулировках и вердиктах. В auto-режиме данные не покидают машину; LLM можно отключить `--llm off`, оставив обученный ML и KNN. Установка модели требует сети и выполняется только явной командой `llm-install`.
+- Гибридный скан с Qwen3 в reasoning-режиме может занимать дополнительное время (десятки секунд на одну команду на CPU); ограничивайте `--llm-max-commands` и `--llm-timeout`.
 
 ## Безопасность
 
 - Сервер слушает `127.0.0.1`.
 - Нет CDN, внешних шрифтов и аналитики.
+- Гибридный ML/LLM-этап в auto-режиме использует только localhost (llama.cpp/Ollama); сканирование и `serve` не загружают модели из сети. Явный не-localhost `--llm-url` передаёт выбранные аномальные команды и агрегированную сводку внешнему эндпоинту — используйте только осознанно.
 - HTML-отчёт автономен и не требует сети.
 - Содержимое артефактов экранируется при выводе в UI.
 - Не запускайте TriageHound с правами выше необходимых; для чтения триажа достаточно обычного пользователя.
@@ -352,7 +396,7 @@ triagehound/
 python -m unittest discover -s tests -v
 ```
 
-Тесты не используют реальные данные: создают минимальный синтетический Windows-триаж, MFT-каталог, UAC-коллекцию, проверяют привязку хешей, графовые связи, извлечение IOC (включая вложенные `event_data`/IP-literal URL) без ложных версий, новые эвристики цепочек процессов, credential dumping, MFT Startup, Base64/anti-VM/метаданные/beaconing/download→exec, а также Linux-конфигурации и HTTP-payload.
+Тесты не используют реальные данные: создают минимальный синтетический Windows-триаж, MFT-каталог, UAC-коллекцию, проверяют привязку хешей, графовые связи, извлечение IOC (включая вложенные `event_data`/IP-literal URL) без ложных версий, новые эвристики цепочек процессов, credential dumping, MFT Startup, Base64/anti-VM/метаданные/beaconing/download→exec, Linux-конфигурации и HTTP-payload, а также нормализатор команд, качество обученной ML-модели, KNN-новизну, гибридный fallback, записи `AI / ML`, псевдо-LLM OpenAI-совместимый сервер и калибровку LLM-ответов.
 
 ## Лицензия
 

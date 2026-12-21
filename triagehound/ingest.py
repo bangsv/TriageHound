@@ -49,6 +49,19 @@ class ScanOptions:
     regripper_path: str = ""
     regripper_timeout: int = 90
     plaso_timeout: int = 300
+    # Hybrid ML/LLM stage (runs after heuristics and external analyzers).
+    ml: str = "auto"                  # auto | off
+    ml_anomaly_threshold: float = 0.55
+    ml_risk_threshold: float = 0.50
+    ml_finding_threshold: float = 0.62
+    ml_max_findings: int = 22
+    llm: str = "auto"                 # auto | off | local | openai
+    llm_model: str = ""
+    llm_url: str = ""
+    llm_home: str = ""
+    llm_max_commands: int = 5
+    llm_timeout: float = 240.0
+    llm_max_tokens: int = 550
     verbose: bool = False
     progress: Optional[Callable[[str], None]] = None
 
@@ -183,7 +196,7 @@ def scan(opts: ScanOptions) -> ScanResult:
             "Для их разбора нужны Eric Zimmerman Tools (--ez-tools)."
         )
 
-    builder = Builder(graph, name, opts.host or (known_hosts[0] if len(known_hosts) == 1 else ""))
+    builder = Builder(graph, name, opts.host or (known_hosts[0] if len(known_hosts) == 1 else ""), options=opts)
     total = len(parse_files)
     for idx, af in enumerate(parse_files, 1):
         label = af.artifact

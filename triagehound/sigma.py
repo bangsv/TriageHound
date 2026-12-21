@@ -566,7 +566,8 @@ def _mitre(tags: Iterable[str]) -> list[str]:
     return out
 
 
-def run_sigma(builder: Any, *, max_seconds: float = 90.0, max_matches: int = 4000) -> dict[str, Any]:
+def run_sigma(builder: Any, *, max_seconds: float = 90.0, max_matches: int = 4000,
+              include_windows: bool = True) -> dict[str, Any]:
     """Evaluate the packaged Sigma Windows rules against EVTX records."""
     import time
     from .util import to_iso, truncate
@@ -600,6 +601,10 @@ def run_sigma(builder: Any, *, max_seconds: float = 90.0, max_matches: int = 400
             )
             break
         platform = "windows" if record.get("artifact") == "Event Log (EVTX)" else "linux"
+        # When Hayabusa already provided the Windows backend, the built-in
+        # evaluator still covers Linux/UAC Sigma rules (external.py contract).
+        if platform == "windows" and not include_windows:
+            continue
         cats = _record_categories(record)
         services = _record_services(record)
         event = _event_from_record(record)

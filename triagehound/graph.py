@@ -340,6 +340,8 @@ class Graph:
         self.mft_entries: list[list[Any]] = []
         self.mft_sources: list[dict[str, Any]] = []
         self._mft_source_index: dict[tuple[str, str], int] = {}
+        self.external_analysis: dict[str, Any] = {}
+        self.hybrid_analysis: dict[str, Any] = {}
         self.started_at = now_iso()
         self.finished_at: Optional[str] = None
         self.observations = 0
@@ -864,6 +866,7 @@ class Graph:
             "artifacts": sorted(self.artifacts.values(), key=lambda a: a["name"]),
             "sources": self.sources,
             "warnings": self.warnings,
+            "hybrid": getattr(self, "hybrid_analysis", {}) or {},
             "mft": mft_entries,
             "mft_sources": self.mft_sources,
             "mft_meta": {

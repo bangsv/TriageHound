@@ -157,6 +157,7 @@
     highlightNodes: new Set(),
     tab: 'graph',
     viewMode: 'graph',
+    hybrid: {}, aiFilter: 'candidates', aiQuery: '', aiSort: 'hybrid',
     layoutMode: 'clusters',
     clusterRings: [],
     textScale: 1,
@@ -216,6 +217,7 @@
     state.artifacts = data.artifacts || [];
     state.sources = data.sources || [];
     state.warnings = data.warnings || [];
+    state.hybrid = data.hybrid || {};
     state.mftEntries = Array.isArray(data.mft) ? data.mft : [];
     state.mftSources = data.mft_sources || [];
     state.mftMeta = data.mft_meta || {};
@@ -241,6 +243,7 @@
     renderTimeline();
     renderSources();
     renderArtifactExplorer();
+    renderAI();
     initTextZoom();
     initClock();
     initCanvas();
@@ -1942,6 +1945,18 @@
       extRows.push(`<div class="dfir-check"><b>${fmtNum(pl.timeline_events || 0)}</b><span>Supertimeline: событий (${esc(pl.mode || '—')})</span></div>`);
     }
     const externalHtml = extRows.length ? `<section class="dfir-card"><div class="dfir-card-head"><h3>Внешние проверки</h3><span>YARA · Sigma · Autoruns · RegRipper · Plaso</span></div>${extRows.join('')}</section>` : '';
+    const hybrid = state.hybrid || {};
+    const hc = hybrid.counts || {};
+    const hllm = hybrid.llm || {};
+    const hml = hybrid.ml || {};
+    const hybridHtml = hybrid.enabled ? `<section class="dfir-card ai-overview-card">
+      <div class="dfir-card-head"><h3>Гибридный AI-анализ</h3><span>эвристики + ML + локальная LLM</span></div>
+      <div class="dfir-check"><b>${fmtNum(hc.unique_commands || 0)}</b><span>уникальных командных групп из ${fmtNum(hc.raw_commands || 0)} событий; ${fmtNum(hc.anomalies || 0)} аномалий-кандидатов</span></div>
+      <div class="dfir-check"><b>${fmtNum(hc.llm_analyzed || 0)}</b><span>команд получили LLM-вердикт; бэкенд: ${esc(hllm.backend || '—')}, модель: ${esc(hllm.model || '—')}</span></div>
+      <div class="dfir-check"><b>${fmtNum(hc.findings_added || 0)}</b><span>гибридных находок; ML-риск и KNN работают даже без LLM</span></div>
+      <div class="dfir-note">${esc((hllm.expert || {}).executive_summary || 'LLM-эксперт ещё не запускалась или недоступна; ML-анализ и эвристики продолжают работать.')}</div>
+      <div class="dfir-actions" style="margin-top:8px"><button class="detail-action" data-ioc-jump="ai">Открыть AI-анализ</button></div>
+    </section>` : '';
     $('iocBody').innerHTML = `<div class="dfir-overview">
       <div class="dfir-hero">
         <div><div class="dfir-hero-kicker">DFIR TRIAGE OVERVIEW</div>
@@ -1973,7 +1988,7 @@
           <div class="dfir-note"><b>Как читать IOC.</b> «структура» — адрес/URL/хеш из выделенного поля или сетевого узла; «из текста» — извлечено из командной строки или evidence по сетевому контексту. Версии файлов и имена в путях не считаются IP/доменами.</div>
         </section>
       </div>
-      ${externalHtml}
+      ${externalHtml}${hybridHtml}
     </div>`;
   }
 
@@ -2117,6 +2132,159 @@
     $('artifactCount').textContent = `${fmtNum(filtered.length)} ${filtered.length === 1 ? 'запись' : 'записей'}${filtered.length > visible.length ? ` · показано ${fmtNum(visible.length)}` : ''}`;
     $('artifactMore').hidden = filtered.length <= visible.length;
     syncSourceSelection();
+  }
+
+  // =====================================================================
+  // Hybrid AI / ML view
+  // =====================================================================
+  const AI_VERDICT_RU = { benign: 'benign / безопасно', suspicious: 'suspicious / подозрительно', malicious: 'malicious / вредоносно' };
+
+  function aiRiskColor(score) {
+    const n = Number(score || 0);
+    return n >= 0.8 ? '#d5625b' : n >= 0.62 ? '#d88a50' : n >= 0.4 ? '#d7a65c' : '#8b9a8e';
+  }
+
+  function aiList(items, limit = 6) {
+    const rows = (items || []).filter(Boolean).slice(0, limit);
+    return rows.length ? `<ul>${rows.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+  }
+
+  function renderAiExpert(expert, llm) {
+    if (!expert || !expert.executive_summary) return '';
+    const isLlm = llm.expert_source === 'llm';
+    const riskLabels = { low: 'Низкий', medium: 'Средний', high: 'Высокий', critical: 'Критический' };
+    const riskColors = { low: '#7fb0a4', medium: '#d7a65c', high: '#d88a50', critical: '#d5625b' };
+    const risk = String(expert.risk_level || 'medium');
+    const color = riskColors[risk] || '#d7a65c';
+    return `<section class="ai-expert-card ${isLlm ? 'from-llm' : 'fallback'}">
+      <div class="ai-expert-head">
+        <div><div class="av-kicker">${isLlm ? 'LLM EXPERT // AGGREGATED CASE REVIEW' : 'DETERMINISTIC FALLBACK // LLM НЕДОСТУПНА'}</div>
+          <h3>${isLlm ? 'Итоговая оценка локального LLM-эксперта' : 'Детерминированная сводка по находкам и ML'}</h3></div>
+        <div class="ai-expert-risk" style="--risk-color:${color}"><b>${esc(riskLabels[risk] || risk)}</b><span>риск · уверенность ${Math.round(Number(expert.confidence || 0) * 100)}%</span></div>
+      </div>
+      <p class="ai-expert-summary">${esc(expert.executive_summary)}</p>
+      <div class="ai-expert-grid">
+        <div><b>Ключевые риски</b>${aiList(expert.key_risks) || '<span class="av-muted">—</span>'}</div>
+        <div><b>Рекомендуемые действия</b>${aiList(expert.recommended_actions) || '<span class="av-muted">—</span>'}</div>
+        <div><b>Проверить на ложные срабатывания</b>${aiList(expert.false_positive_notes) || '<span class="av-muted">—</span>'}</div>
+      </div>
+    </section>`;
+  }
+
+  function renderAI() {
+    const h = state.hybrid || {};
+    const ml = h.ml || {};
+    const llm = h.llm || {};
+    const commands = Array.isArray(ml.commands) ? ml.commands : [];
+    const anomalies = Array.isArray(ml.anomalies) ? ml.anomalies : [];
+    const counts = h.counts || {};
+    const thresholds = h.thresholds || { anomaly: 0.55, risk: 0.5, finding: 0.62 };
+    const model = h.model || {};
+    const badge = $('aiBadge');
+    if (badge) {
+      badge.textContent = fmtNum(counts.findings_added || 0);
+      badge.hidden = !h.enabled;
+    }
+    $('aiPanelCount').textContent = h.enabled ? `${fmtNum(commands.length)} групп` : '';
+    $('aiPanelSummary').innerHTML = h.enabled ? `
+      <div class="dfir-check"><b>${fmtNum(commands.length)}</b><span>уникальных командных групп из ${fmtNum(counts.raw_commands || 0)} событий</span></div>
+      <div class="dfir-check"><b>${fmtNum(counts.llm_analyzed || 0)}</b><span>команд получили LLM-вердикт</span></div>
+      <div class="dfir-check"><b>${fmtNum(counts.findings_added || 0)}</b><span>гибридных находок добавлено к правилам и внешним движкам</span></div>
+      <div class="hint-card"><b>Модель</b><p>${esc(model.type || 'ML')} · ${Number((model.size_bytes || 0) / 1024).toFixed(1)} КБ<br>${esc(model.trained_at || '')}<br>порог аномалии ${Number(thresholds.anomaly || 0.55).toFixed(2)} · ML-риска ${Number(thresholds.risk || 0.5).toFixed(2)}</p></div>` :
+      `<div class="hint-card"><b>AI-анализ отсутствует</b><p>Кейс создан до версии 1.7 или ML отключён. Пересканируйте кейс с параметрами <code>--ml auto --llm auto</code>, чтобы получить ML/LLM-вердикты.</p></div>`;
+
+    if (!h.enabled) {
+      $('aiStats').innerHTML = '';
+      $('aiLlmBanner').innerHTML = `<div class="ai-llm-banner-line neutral"><b>Нет данных гибридного анализа.</b><span>Пересканируйте кейс TriageHound 1.7+; существующие находки, граф и внешние движки не затронуты.</span></div>`;
+      $('aiExpert').innerHTML = '';
+      $('aiList').innerHTML = `<div class="mft-empty"><b>AI/ML-анализ ещё не выполнялся для этого кейса</b><span>Обученная модель, KNN/статистические профили и локальная LLM добавляют результаты на этапе scan. Старые кейсы остаются доступны во всех прежних вкладках.</span></div>`;
+      $('aiProfileWrap').hidden = true;
+      $('aiCount').textContent = '0 команд';
+      return;
+    }
+
+    $('aiStats').innerHTML = `
+      <div class="av-stat"><b>${fmtNum(commands.length)}</b><span>командных групп</span></div>
+      <div class="av-stat"><b>${fmtNum(counts.anomalies || 0)}</b><span>аномалий-кандидатов</span></div>
+      <div class="av-stat"><b>${fmtNum(counts.llm_analyzed || 0)}</b><span>LLM-вердиктов</span></div>
+      <div class="av-stat"><b>${fmtNum(counts.findings_added || 0)}</b><span>гибридных находок</span></div>`;
+    $('aiSubtitle').textContent = `${fmtNum(counts.raw_commands || 0)} командных событий · ${fmtNum(commands.length)} уникальных групп · модель ${model.version || '—'} (${Number((model.size_bytes || 0) / 1024).toFixed(1)} КБ) · гибридный риск = правила + ML + KNN/профиль + LLM.`;
+
+    const llmOk = llm.expert_source === 'llm';
+    const llmTitle = llmOk ? 'Локальная LLM-аналитика выполнена' : (llm.status === 'disabled' ? 'LLM-вердикты отключены' : 'LLM-вердикты недоступны — показан детерминированный fallback');
+    const llmDetail = llmOk
+      ? `${llm.backend || 'local'} · ${llm.model || '—'} · вызовов ${fmtNum(llm.calls || 0)}, успешно ${fmtNum(llm.success_calls || 0)} · ${Number(llm.elapsed_seconds || 0).toFixed(1)} с${llm.status === 'partial' ? ' · частично (часть команд без вердикта)' : ''}`
+      : `${llm.reason || (llm.fallback ? 'LLM недоступна — ML и эвристики продолжат работу.' : '')}${llmOk ? '' : ' · установить локальную модель: python triagehound.py llm-install'}`;
+    $('aiLlmBanner').innerHTML = `<div class="ai-llm-banner-line ${llmOk ? 'ok' : llm.status === 'disabled' ? 'neutral' : 'warn'}">
+      <b>${esc(llmTitle)}</b><span>${esc(llmDetail)}</span></div>`;
+    $('aiExpert').innerHTML = renderAiExpert(llm.expert, llm);
+
+    const q = state.aiQuery.trim().toLowerCase();
+    let rows = commands.filter(c => {
+      const mode = state.aiFilter;
+      if (mode === 'candidates' && !((c.anomaly_score || 0) >= thresholds.anomaly || (c.ml_risk || 0) >= thresholds.risk || c.llm || (c.rule_score || 0) > 0 || (c.hybrid_score || 0) >= thresholds.finding)) return false;
+      if (mode === 'llm' && !c.llm) return false;
+      if (mode === 'high' && !((c.hybrid_score || 0) >= 0.72 || ['high', 'critical'].includes(c.severity))) return false;
+      if (mode === 'rules' && !((c.rule_score || 0) > 0 || (c.rule_findings || []).length)) return false;
+      if (!q) return true;
+      return [c.command, ...(c.commands || []), c.normalized, c.process, c.parent, c.host, ...(c.users || []),
+        ...(c.anomaly_reasons || []), ...(c.rule_findings || []), ...(c.ml_indicators || []),
+        c.llm?.summary, ...(c.llm?.reasons || [])].join(' ').toLowerCase().includes(q);
+    });
+    const sort = state.aiSort;
+    rows = [...rows].sort((a, b) => {
+      if (sort === 'ml') return (b.ml_risk || 0) - (a.ml_risk || 0);
+      if (sort === 'anomaly') return (b.anomaly_score || 0) - (a.anomaly_score || 0);
+      if (sort === 'recent') return String(b.first_seen || '').localeCompare(String(a.first_seen || ''));
+      return (b.hybrid_score || 0) - (a.hybrid_score || 0);
+    });
+    const shown = rows.slice(0, 120);
+    $('aiList').innerHTML = shown.map(c => {
+      const sev = SEV[c.severity] || SEV.riskinfo || SEV.info;
+      const llm = c.llm || {};
+      const llmLine = llm.verdict
+        ? `<div class="ai-llm-block"><div><b>LLM: ${esc(AI_VERDICT_RU[llm.verdict] || llm.verdict)}</b><span>риск ${esc(llm.risk)}/100 · уверенность ${Math.round(Number(llm.confidence || 0) * 100)}%</span></div>
+            <p>${esc(llm.summary || '')}</p>${aiList(llm.reasons, 3)}${(llm.recommended_checks || []).length ? `<div class="ai-check-line"><b>Проверить:</b> ${esc((llm.recommended_checks || []).slice(0, 3).join(' · '))}</div>` : ''}</div>`
+        : (c.rule_findings || []).length ? `<div class="ai-rule-line"><b>Связанные находки:</b> ${esc((c.rule_findings || []).slice(0, 4).join(' · '))}</div>` : '';
+      const reasons = (c.anomaly_reasons || []).length
+        ? `<div class="ai-reasons">${c.anomaly_reasons.slice(0, 6).map(r => `<span>${esc(r)}</span>`).join('')}</div>` : '';
+      const nodes = (c.node_ids || []).filter(id => state.nodeById.has(id)).slice(0, 2);
+      const actions = [
+        c.finding_id ? `<button type="button" class="detail-action" data-ai-finding="${esc(c.finding_id)}">Находка</button>` : '',
+        (c.record_ids || [])[0] && state.recordById.has(c.record_ids[0]) ? `<button type="button" class="detail-action" data-ai-record="${esc(c.record_ids[0])}">Запись</button>` : '',
+        ...nodes.map(id => `<button type="button" class="detail-action" data-ai-node="${esc(id)}">${esc(short(state.nodeById.get(id)?.label || 'Объект', 28))}</button>`),
+      ].filter(Boolean).join('');
+      return `<article class="ai-card sev-${esc(c.severity || 'low')}" data-ai-card="${esc(c.id)}">
+        <div class="ai-card-head">
+          <div class="ai-card-title"><b>${esc(c.process || 'unknown')}</b><small>${esc(c.host || '—')} · родитель ${esc(c.parent || '—')} · ${esc((c.users || []).slice(0, 2).join(', ') || 'пользователь —')}</small></div>
+          <div class="ai-card-score" style="--score-color:${aiRiskColor(c.hybrid_score)}"><b>${Math.round(Number(c.hybrid_score || 0) * 100)}</b><span>ГИБРИД</span><em style="color:${sev.color}">${esc(sev.ru)}</em></div>
+        </div>
+        <div class="ai-command" title="${esc(c.command || '')}">${esc(short(c.command || '—', 480))}</div>
+        <div class="ai-metrics">
+          <span><b>ML-риск</b>${Math.round(Number(c.ml_risk || 0) * 100)}%</span>
+          <span><b>KNN / профиль</b>${Math.round(Number(c.anomaly_score || 0) * 100)}%</span>
+          <span><b>Правила</b>${Math.round(Number(c.rule_score || 0) * 100)}%</span>
+          <span><b>LLM</b>${llm.verdict ? `${esc(AI_VERDICT_RU[llm.verdict]?.split(' ')[0] || llm.verdict)} · ${esc(llm.risk)}` : 'не анализировалась'}</span>
+          <span><b>Наблюдений</b>${fmtNum(c.count || 1)}</span>
+          <span><b>Период</b>${esc(fmtTime(c.first_seen, false))}</span>
+          <span><b>Источник</b>${esc(c.command_quality === 'image_only' ? 'образ процесса (CommandLine отсутствует)' : c.command_quality === 'script_block' ? 'ScriptBlock EVTX 4104' : 'командная строка')}</span>
+        </div>
+        ${(c.ml_indicators || []).length ? `<div class="ai-indicators"><b>ML-индикаторы:</b> ${esc(c.ml_indicators.slice(0, 7).join(' · '))}</div>` : ''}
+        ${reasons}${llmLine}
+        <div class="ai-card-foot"><span>${esc(c.artifact || '')}${c.normalized ? ' · ' + esc(short(c.normalized, 110)) : ''}</span><div class="ai-card-actions">${actions || '<span class="av-muted">нет связанных объектов</span>'}</div></div>
+      </article>`;
+    }).join('') || `<div class="mft-empty"><b>По текущему фильтру команд нет</b><span>Измените фильтр или поиск; ML/LLM-результаты по другим командам остаются в кейсе.</span></div>`;
+    $('aiCount').textContent = `${fmtNum(rows.length)} команд${rows.length > shown.length ? ` · показано ${fmtNum(shown.length)}` : ''} · всего ${fmtNum(commands.length)} групп`;
+
+    const standalone = anomalies.filter(a => a.type !== 'command');
+    $('aiProfileWrap').hidden = standalone.length === 0;
+    if (standalone.length) {
+      $('aiProfileAnomalies').innerHTML = standalone.slice(0, 24).map(a => `<div class="ai-profile-card">
+        <div><b>${esc(a.title || 'Аномалия профиля')}</b><span>${esc(a.host || '—')} · ${esc(a.type || '')} · score ${Math.round(Number(a.score || 0) * 100)}%</span></div>
+        <p>${esc(a.detail || '')}</p>
+        <div class="ai-card-actions">${(a.node_ids || []).filter(id => state.nodeById.has(id)).slice(0, 2).map(id => `<button type="button" class="detail-action" data-ai-node="${esc(id)}">${esc(short(state.nodeById.get(id)?.label || 'Объект', 28))}</button>`).join('')}${a.record_id && state.recordById.has(a.record_id) ? `<button type="button" class="detail-action" data-ai-record="${esc(a.record_id)}">Запись</button>` : ''}</div>
+      </div>`).join('');
+    }
   }
 
   function resetArtifactFilters() {
@@ -4177,6 +4345,35 @@
       state.iocPublicOnly = !state.iocPublicOnly;
       renderIOC();
     });
+    $('aiSearch').addEventListener('input', (e) => {
+      state.aiQuery = e.target.value;
+      renderAI();
+    });
+    $('aiFilter').addEventListener('change', (e) => {
+      state.aiFilter = e.target.value;
+      renderAI();
+    });
+    $('aiSort').addEventListener('change', (e) => {
+      state.aiSort = e.target.value;
+      renderAI();
+    });
+    $('aiClear').addEventListener('click', () => {
+      state.aiQuery = '';
+      state.aiFilter = 'candidates';
+      state.aiSort = 'hybrid';
+      $('aiSearch').value = '';
+      $('aiFilter').value = 'candidates';
+      $('aiSort').value = 'hybrid';
+      renderAI();
+    });
+    $('aiView').addEventListener('click', (e) => {
+      const findingBtn = e.target.closest('[data-ai-finding]');
+      if (findingBtn) { renderFindingDrawer(findingBtn.dataset.aiFinding); return; }
+      const recordBtn = e.target.closest('[data-ai-record]');
+      if (recordBtn) { renderRecordDrawer(recordBtn.dataset.aiRecord); return; }
+      const nodeBtn = e.target.closest('[data-ai-node]');
+      if (nodeBtn) { renderNodeDrawer(nodeBtn.dataset.aiNode); return; }
+    });
     $('iocCopy').addEventListener('click', () => {
       if (!state.iocSelected) { toast('Сначала выберите строку'); return; }
       const all = Object.values(state.iocData || {}).flat();
@@ -4561,7 +4758,7 @@
       } else if (e.key.toLowerCase() === 'f' && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) {
         fitGraph();
       } else if (['1','2','3','4','5'].includes(e.key) && !['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) {
-        switchTab(['graph','findings','timeline','sources','iocs'][Number(e.key) - 1]);
+        switchTab(['graph','findings','timeline','sources','iocs','ai'][Number(e.key) - 1]);
       }
     });
 
@@ -4656,18 +4853,21 @@
     if (!opts.silent) pushNav();
     state.tab = tab;
     document.querySelectorAll('.rail-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-    ['graph','findings','timeline','sources','iocs'].forEach(t => {
+    ['graph','findings','timeline','sources','iocs','ai'].forEach(t => {
       const panel = $('panel-' + t);
       if (panel) panel.hidden = t !== tab;
     });
     const artifactMode = tab === 'sources';
     const iocMode = tab === 'iocs';
+    const aiMode = tab === 'ai';
     $('stage').classList.toggle('artifact-mode', artifactMode);
     $('stage').classList.toggle('ioc-mode', iocMode);
+    $('stage').classList.toggle('ai-mode', aiMode);
     $('artifactView').hidden = !artifactMode;
     $('iocView').hidden = !iocMode;
-    $('treeTextView').hidden = artifactMode || iocMode || state.viewMode !== 'text';
-    if (artifactMode || iocMode) {
+    $('aiView').hidden = !aiMode;
+    $('treeTextView').hidden = artifactMode || iocMode || aiMode || state.viewMode !== 'text';
+    if (artifactMode || iocMode || aiMode) {
       state.sim.active = false;
     } else if (state.viewMode === 'text') {
       renderTextTree();
@@ -4679,6 +4879,8 @@
       renderArtifactExplorer();
     } else if (iocMode) {
       renderIOC();
+    } else if (aiMode) {
+      renderAI();
     } else {
       draw();
     }
@@ -4782,7 +4984,7 @@
   // Small read-only automation surface for analysts who want to script a
   // case in DevTools or in a report. It never sends data anywhere.
   window.TriageHound = {
-    version: '1.6.0',
+    version: '1.7.0',
     state,
     selectNode,
     focusNode,

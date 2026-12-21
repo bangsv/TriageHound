@@ -92,6 +92,10 @@
             <svg viewBox="0 0 24 24" width="17" height="17"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="7" cy="6" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="16" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="9" cy="18" r="2.2" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
             <span>Сводка</span>
           </button>
+          <button class="rail-tab" data-tab="ai" role="tab" title="AI/ML-анализ">
+            <svg viewBox="0 0 24 24" width="17" height="17"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9 2.8v2.2M15 2.8v2.2M9 19v2.2M15 19v2.2M2.8 9H5M2.8 15H5M19 9h2.2M19 15h2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M9.2 14.8l1.9-5.6h1.8l1.9 5.6M10 13.1h4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>AI</span><em id="aiBadge">0</em>
+          </button>
         </nav>
 
         <div id="sidebarScroll">
@@ -147,6 +151,16 @@
               <b>Сводка по триажу</b>
               <p><b>DFIR-обзор</b> показывает приоритетные направления и пробелы коллекции. Ниже — уникальные IP, домены, URL, хеши, учётные записи, хосты, службы и порты. Клик по строке открывает объект или его записи.</p>
             </div>
+          </section>
+
+          <section class="panel" id="panel-ai" hidden>
+            <div class="panel-label">ГИБРИДНЫЙ АНАЛИЗ <span id="aiPanelCount"></span></div>
+            <div class="hint-card">
+              <b>Эвристики + ML + локальная LLM</b>
+              <p>Обученная модель оценивает команды и находит KNN/профильные аномалии. Только остаточные аномалии получает локальная LLM; итоговый отчёт опирается на все находки, включая Sigma/YARA. Данные не покидают машину.</p>
+            </div>
+            <div class="divider"></div>
+            <div id="aiPanelSummary" class="ai-panel-summary"></div>
           </section>
 
           <section class="panel" id="panel-sources" hidden>
@@ -233,6 +247,45 @@
             <button id="iocClear" class="av-clear">Сбросить фильтр</button>
           </div>
           <div id="iocBody" class="ioc-body"></div>
+        </section>
+
+        <section id="aiView" class="artifact-view ai-view" hidden>
+          <header class="av-head">
+            <div>
+              <div class="av-kicker">HYBRID DFIR // HEURISTICS + ML + LOCAL LLM</div>
+              <h2>AI/ML-анализ</h2>
+              <p id="aiSubtitle">Обученный ML-детектор команд, KNN/статистические аномалии и локальный LLM-аналитик. Результаты объединены с правилами и внешними движками.</p>
+            </div>
+            <div class="av-stats" id="aiStats"></div>
+          </header>
+          <div id="aiLlmBanner" class="ai-llm-banner"></div>
+          <div id="aiExpert" class="ai-expert"></div>
+          <div class="av-toolbar">
+            <div class="av-search">
+              <svg viewBox="0 0 24 24" width="17" height="17"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16.5 16.5L21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <input id="aiSearch" type="search" placeholder="Поиск по команде, процессу, хосту, причине аномалии…" autocomplete="off">
+            </div>
+            <select id="aiFilter" class="av-select" title="Фильтр AI-анализа">
+              <option value="all">Все команды</option>
+              <option value="candidates" selected>Аномалии и кандидаты</option>
+              <option value="llm">С вердиктом LLM</option>
+              <option value="high">Высокий гибридный риск</option>
+              <option value="rules">Подтверждено правилами</option>
+            </select>
+            <select id="aiSort" class="av-select" title="Сортировка AI-анализа">
+              <option value="hybrid">Сначала гибридный риск</option>
+              <option value="ml">Сначала ML-риск</option>
+              <option value="anomaly">Сначала аномалия</option>
+              <option value="recent">Сначала новые</option>
+            </select>
+            <button id="aiClear" class="av-clear">Сбросить</button>
+          </div>
+          <div id="aiList" class="ai-list"></div>
+          <div id="aiProfileWrap" class="ai-profile-wrap" hidden>
+            <div class="av-kicker" style="margin-bottom:6px">ПРОФИЛЬНЫЕ АНОМАЛИИ БЕЗ КОМАНДНОЙ СТРОКИ</div>
+            <div id="aiProfileAnomalies" class="ai-profile-anomalies"></div>
+          </div>
+          <div class="av-footer"><span id="aiCount">—</span><span id="aiFooterHint">карточки кликабельны → запись, объект или находка</span></div>
         </section>
 
         <section id="treeTextView" class="text-tree-view" hidden>
@@ -394,20 +447,20 @@
   <div id="helpModal" class="modal" hidden>
     <div class="modal-card">
       <button class="modal-close" data-close-modal="helpModal">×</button>
-      <div class="modal-kicker">TRIAGEHOUND // 1.6</div>
+      <div class="modal-kicker">TRIAGEHOUND // 1.7</div>
       <h2>Консоль расследования: Windows KAPE и Linux UAC</h2>
       <p>Программа объединяет артефакты KAPE/UAC и Eric Zimmerman Tools в одну модель: компьютеры, учётные записи, процессы, контейнеры, службы, задачи, USB, сетевые объекты и доказательства.</p>
       <div class="help-grid">
         <div><b>1. Соберите триаж</b><span>KAPE с Windows-артефактами, UAC-коллекция Linux или готовые CSV EvtxECmd, PECmd, AmcacheParser, AppCompatCacheParser, SrumECmd, MFTECmd, RECmd.</span></div>
         <div><b>2. Запустите скан</b><span><code>python -m triagehound scan &lt;папка&gt; --serve</code></span></div>
-        <div><b>3. Выберите представление</b><span>Граф для связей (кластеры/силы), дерево для радиальной иерархии, текст — полный pstree-список всех объектов. Масштаб текста — A− / A+.</span></div>
-        <div><b>4. Откройте артефакт</b><span>«Артефакты» → запись → таблица, «MFT Explorer» или «MFT» для полного дерева дисков. Для таблицы фильтр столбца «=» включает значение, «≠» исключает. Сводка содержит DFIR-обзор, IOC и покрытие коллекции.</span></div>
+        <div><b>3. Выберите представление</b><span>Граф для связей, дерево для иерархии, текст — pstree-список объектов. «AI-анализ» показывает обученный ML-риск, KNN/профильные аномалии, локальные LLM-вердикты и итоговый отчёт эксперта.</span></div>
+        <div><b>4. Откройте артефакт</b><span>«Артефакты» → запись → таблица, «MFT Explorer» или «MFT». Фильтр столбца: «=» включает, «≠» исключает. Сводка содержит DFIR-обзор, IOC и покрытие коллекции.</span></div>
       </div>
       <div class="help-shortcuts">
         <span><kbd>Ctrl K</kbd> поиск</span>
         <span><kbd>F</kbd> вписать</span>
         <span><kbd>Esc</kbd> закрыть</span>
-        <span><kbd>1–5</kbd> вкладки</span>
+        <span><kbd>1–6</kbd> вкладки</span>
       </div>
     </div>
   </div>

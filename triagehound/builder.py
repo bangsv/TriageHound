@@ -180,10 +180,12 @@ def _initial_path_risk(path: str) -> int:
 
 
 class Builder:
-    def __init__(self, graph: Graph, case_name: str, default_host: str = "") -> None:
+    def __init__(self, graph: Graph, case_name: str, default_host: str = "",
+                 options: Any = None) -> None:
         self.graph = graph
         self.case_name = case_name
         self.default_host = normalize_host(default_host)
+        self.options = options
         self.rule_engine = RuleEngine(self)
         # Complete raw EVTX events for Sigma; the normal parser deliberately
         # normalizes only selected event IDs for the graph.
@@ -644,9 +646,9 @@ class Builder:
             "user": kwargs.get("user", ""),
             "path": kwargs.get("path", ""),
             "path2": "",
-            "process": "",
-            "parent": "",
-            "cmdline": "",
+            "process": kwargs.get("process", ""),
+            "parent": kwargs.get("parent", ""),
+            "cmdline": kwargs.get("cmdline", ""),
             "remote": "",
             "remote_kind": "",
             "port": "",
@@ -775,6 +777,12 @@ class Builder:
         # all records and parser-level findings are available.
         from .analytics import run_advanced_heuristics
         run_advanced_heuristics(self)
+        # Hybrid stage runs last: it sees all heuristics, Sigma/YARA/Autoruns/
+        # RegRipper findings and adds ML/LLM findings without removing any of
+        # them. The local LLM is optional and degrades to a deterministic
+        # fallback while keeping the trained ML models active.
+        from .hybrid import run_hybrid_analysis
+        run_hybrid_analysis(self, self.options)
 
     # ------------------------------------------------------------------
     # Handlers

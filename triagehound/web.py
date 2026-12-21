@@ -160,7 +160,9 @@ class CaseRequestHandler(BaseHTTPRequestHandler):
                 ctype = "application/javascript; charset=utf-8"
             if target.suffix == ".css":
                 ctype = "text/css; charset=utf-8"
-            self._send(200, target.read_bytes(), ctype, cache=True)
+            # JS/CSS carry the UI version; revalidate them on every load so a
+            # browser does not keep an old interface after upgrading the tool.
+            self._send(200, target.read_bytes(), ctype, cache=target.suffix not in {".js", ".css"})
             return
         self._send(404, b"Not found", "text/plain; charset=utf-8")
 
