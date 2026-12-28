@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 
-from triagehound.sigma import SigmaRule, _event_from_record, _record_categories
+from triagehound.graph import Graph
+from triagehound.sigma import SigmaRule, _event_from_record, _record_categories, run_sigma
 from triagehound.yara import _is_high_signal, _is_utility
 from triagehound.plaso import _timestamp_from_row
 
@@ -32,6 +34,22 @@ def _record(**overrides):
 
 
 class SigmaTests(unittest.TestCase):
+    def test_run_sigma_include_windows_contract(self):
+        graph = Graph()
+        graph.records.append(_record(
+            id="record:windows", artifact="Event Log (EVTX)",
+            cmdline="powershell.exe -nop -enc SQBFAFgA",
+        ))
+        graph.records.append({
+            "id": "record:linux", "artifact": "UAC syslog", "action": "OBSERVED",
+            "host": "linux-host", "title": "syslog", "source": "syslog",
+        })
+        report = run_sigma(SimpleNamespace(graph=graph), include_windows=False, max_seconds=5)
+        self.assertEqual(report["mode"], "builtin")
+        self.assertEqual(report["records_windows"], 0)
+        self.assertEqual(report["records_linux"], 1)
+        self.assertEqual(report["records_scanned"], 1)
+
     def test_process_creation_rule_matches_normalized_evtx(self):
         rule = SigmaRule({
             "id": "test-rule", "title": "PowerShell encoded", "level": "high",
